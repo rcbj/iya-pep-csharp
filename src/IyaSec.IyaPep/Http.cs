@@ -7,11 +7,18 @@ using System.Text;
 
 namespace IyaSec.IyaPep;
 
-/// <summary>Back-channel HTTP to the service. Redirects are not followed.</summary>
+/// <summary>
+/// Back-channel HTTP to the service. Redirects are not followed. One instance
+/// is shared by every thread of its PEP: <see cref="HttpClient"/> is safe for
+/// concurrent requests.
+/// </summary>
 public sealed class Http
 {
     public const int MaxBody = 8 * 1024 * 1024;
     public const string UserAgent = "iya-pep-csharp/0.1.0";
+
+    /// <summary>How long a pooled back-channel connection is kept before it is replaced.</summary>
+    public static readonly TimeSpan PooledConnectionLifetime = TimeSpan.FromMinutes(2);
 
     readonly HttpClient _client;
 
@@ -20,7 +27,7 @@ public sealed class Http
     public static Http Create(string? ca, double timeoutSeconds)
     {
         X509Certificate2Collection? anchors = Trust(ca);
-        var handler = new HttpClientHandler
+        var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
@@ -28,12 +35,16 @@ public sealed class Http
             // channel never goes through a proxy named by the environment.
             UseProxy = false,
             Proxy = null,
+            // One client serves the PEP for its whole life, so its pooled
+            // connections are retired after a while: a DNS change of the
+            // service is then seen by the next connection.
+            PooledConnectionLifetime = PooledConnectionLifetime,
         };
         if (anchors is not null)
         {
             X509Certificate2Collection extra = anchors;
-            handler.ServerCertificateCustomValidationCallback = (message, cert, chain, errors) =>
-                Accept(extra, cert, chain, errors);
+            handler.SslOptions.RemoteCertificateValidationCallback = (sender, cert, chain, errors) =>
+                Accept(extra, cert as X509Certificate2 ?? (cert is null ? null : new X509Certificate2(cert)), chain, errors);
         }
         var client = new HttpClient(handler)
         {

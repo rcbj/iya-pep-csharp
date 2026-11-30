@@ -46,6 +46,20 @@ await pep.StopAsync(cancellationToken);
 - **`StartAsync`** registers and makes the first pull off the caller's thread. A token already cancelled starts nothing.
 - **`StopAsync`** tells the PEP's thread to end and waits, off the caller's thread, while it ships the last decision records. Cancelling stops the wait, not the stop.
 
+### Thread safety
+
+**Create one `Pep` per PEP identity and share it across the whole process.** Every public member of `Pep` is safe to call from any number of threads at once, and the async members may be awaited concurrently:
+
+- **`Decide` and `DecideAsync`** may run in parallel for any subjects. Each call answers its own subject; the Permit cache is keyed by the whole evaluation body, so one subject's Permit is never served to another.
+- **`OnPolicyEvent`** may arrive while decisions are in flight. A Permit that an evaluation brings back after the event (or after a failed evaluation or heartbeat cleared the cache) answers its own caller but is not cached, so no Permit from before a policy change outlives it.
+- **`PullNow`** and the PEP's own pull are serialised, so a slow, older answer never replaces a newer policy.
+- **`Start` and `Stop`** (and their async forms) may race: each worker thread has its own stop signal, so a `Stop` always ends the worker it took, and at most one worker runs.
+- **The Permit cache is a bounded LRU** (`permitCacheMaxEntries`, 10000 by default) with O(1) reads and inserts under one lock.
+- **The back channel** is one `HttpClient` per `Pep`, whose pooled connections are recycled every 2 minutes so a DNS change of the service is seen.
+
+Do not create a `Pep` per request: each one holds a worker thread, a connection pool and its own registration with the service.
+`PepConfig` is read at `Create`; don't change it from another thread afterwards.
+
 ## The PEP's credential
 
 The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, the PEP:
@@ -71,6 +85,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | 30000 | |
 | `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `permitCacheMaxEntries` | 10000 | The most Permits the `central` cache holds, from 1 to 1000000. Over the cap the least recently used Permit is evicted; expired Permits are dropped when read and swept on an insert and on the PEP's tick. |
 | `signals` | false | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | [] | Obligation types the application discharges. |
 | `tlsCa` | | PEM trust anchors for the service, added to the platform's roots. |
