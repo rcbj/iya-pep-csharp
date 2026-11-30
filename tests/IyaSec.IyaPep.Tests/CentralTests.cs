@@ -217,6 +217,28 @@ public class CentralTests
     }
 
     [Fact]
+    public async Task A_redirect_from_the_service_is_not_followed()
+    {
+        using Stub stub = new();
+        lock (stub.Script.Gate)
+        {
+            stub.Script.EvaluationRedirect = stub.Base + "/elsewhere";
+        }
+        Pep pep = Pep.Create(Support.CentralConfig(stub, "redirect"));
+        try
+        {
+            Assert.Equal(DecisionKind.Unavailable, pep.Decide(Alice(), Read42()).Kind);
+            Assert.Equal(DecisionKind.Unavailable, (await pep.DecideAsync(Alice(), Read42())).Kind);
+            Assert.Equal(2, stub.Count("/access/v1/evaluation"));
+            Assert.Equal(0, stub.Count("/elsewhere"));
+        }
+        finally
+        {
+            pep.Close();
+        }
+    }
+
+    [Fact]
     public void The_permit_cache_is_short_and_cleared_by_the_event()
     {
         using Stub stub = new();

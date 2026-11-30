@@ -22,13 +22,15 @@ public class ConcurrencyTests
 {
     const int Threads = 16;
 
+    // REFLECTION, READ-ONLY: that a Start racing a Stop leaves exactly one
+    // worker thread, and that the stopped one has ended, cannot be seen from
+    // outside. Status().Running says whether a worker is registered, not how
+    // many threads are alive, and .NET cannot enumerate managed threads by
+    // name. So the test reads the PEP's own worker and joins its thread; it
+    // never writes to it.
     static Thread? WorkerThread(Pep pep)
     {
         object? worker = typeof(Pep).GetField("_worker", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(pep);
-        if (worker is Thread thread)
-        {
-            return thread;
-        }
         return worker?.GetType().GetField("Thread")?.GetValue(worker) as Thread;
     }
 
@@ -464,13 +466,19 @@ public class ConcurrencyTests
     [Fact]
     public void Concurrency_the_back_channel_recycles_its_connections()
     {
+        // REFLECTION, READ-ONLY: the pooled-connection lifetime is two
+        // minutes, and a test cannot wait that long or see a connection
+        // retired from outside (the stub sees a new connection only when the
+        // handler has already dropped the old one, which also happens for
+        // idle timeouts). So the test reads the handler the client was built
+        // with and compares the one setting; it changes nothing. The proxy
+        // and redirect settings are checked by behaviour instead
+        // (ProxyTests, and the redirect test in CentralTests).
         Http http = Http.Create(null, 5);
         var client = (HttpClient)typeof(Http).GetField("_client", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(http)!;
         var handler = (SocketsHttpHandler)typeof(HttpMessageInvoker).GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!;
+        Assert.Equal(TimeSpan.FromMinutes(2), Http.PooledConnectionLifetime);
         Assert.Equal(Http.PooledConnectionLifetime, handler.PooledConnectionLifetime);
-        Assert.NotEqual(Timeout.InfiniteTimeSpan, handler.PooledConnectionLifetime);
-        Assert.False(handler.UseProxy);
-        Assert.False(handler.AllowAutoRedirect);
     }
 
     [Fact]
