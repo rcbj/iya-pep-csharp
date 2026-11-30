@@ -9,18 +9,10 @@ public class PermitCacheTests
 {
     const long Ms = 1_000_000;
 
-    // Most recently used first, read from the cache's own list.
-    static List<string> Keys(PermitCache cache)
-    {
-        var order = (System.Collections.IEnumerable)typeof(PermitCache)
-            .GetField("_order", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(cache)!;
-        var keys = new List<string>();
-        foreach (object entry in order)
-        {
-            keys.Add((string)entry.GetType().GetProperty("Key")!.GetValue(entry)!);
-        }
-        return keys;
-    }
+    // Which of the keys the cache answers at nowNs. A hit makes the entry most
+    // recently used, so a probe changes the ORDER but never the membership.
+    static List<string> Present(PermitCache cache, long nowNs, params string[] keys) =>
+        keys.Where(key => cache.Get(key, nowNs) is not null).ToList();
 
     static Decision Permit() => Decision.Permit(new List<Obligation>(), new List<Obligation>());
 
@@ -50,15 +42,71 @@ public class PermitCacheTests
         Assert.True(cache.Put("a", Permit(), 1 * Ms, g));
         Assert.True(cache.Put("b", Permit(), 2 * Ms, g));
         Assert.True(cache.Put("c", Permit(), 3 * Ms, g));
-        Assert.Equal(new[] { "c", "b", "a" }, Keys(cache));
+        // The hit on "a" leaves "b" the least recently used, so "d" evicts it.
         Assert.NotNull(cache.Get("a", 4 * Ms));
-        Assert.Equal(new[] { "a", "c", "b" }, Keys(cache));
         Assert.True(cache.Put("d", Permit(), 5 * Ms, g));
-        Assert.Equal(new[] { "d", "a", "c" }, Keys(cache));
-        Assert.Null(cache.Get("b", 6 * Ms));
-        Assert.True(cache.Put("c", Permit(), 7 * Ms, g));
-        Assert.Equal(new[] { "c", "d", "a" }, Keys(cache));
         Assert.Equal(3, cache.Count);
+        Assert.Null(cache.Get("b", 6 * Ms));
+        // Probed in this order, "a" is now the least recently used ...
+        Assert.Equal(new[] { "a", "c", "d" }, Present(cache, 6 * Ms, "a", "c", "d"));
+        // ... until it is put again, which makes it the most recent: "e"
+        // then evicts "c", and "a" stays.
+        Assert.True(cache.Put("a", Permit(), 7 * Ms, g));
+        Assert.Equal(3, cache.Count);
+        Assert.True(cache.Put("e", Permit(), 8 * Ms, g));
+        Assert.Equal(3, cache.Count);
+        Assert.Equal(new[] { "a", "d", "e" }, Present(cache, 9 * Ms, "a", "b", "c", "d", "e"));
+    }
+
+    [Fact]
+    public void The_lru_order_is_seen_through_the_pep_with_a_small_cap()
+    {
+        using Stub stub = new();
+        PepConfig configuration = Support.CentralConfig(stub, "lru-order");
+        configuration.PermitCacheMs = 60_000;
+        configuration.PermitCacheMaxEntries = 3;
+        Pep pep = Pep.Create(configuration);
+        try
+        {
+            Access read = Support.On("read");
+            int Evaluations() => stub.Count("/access/v1/evaluation");
+            // True when the PEP answered from its cache: a hit is counted and
+            // the stub PDP is not asked.
+            bool Hit(string who)
+            {
+                int asked = Evaluations();
+                long hits = pep.Status().PermitCacheHits;
+                Assert.True(pep.Decide(Subject.User(who), read).IsPermit);
+                bool hit = Evaluations() == asked;
+                Assert.Equal(hit ? hits + 1 : hits, pep.Status().PermitCacheHits);
+                return hit;
+            }
+            Assert.False(Hit("a"));
+            Assert.False(Hit("b"));
+            Assert.False(Hit("c"));
+            Assert.Equal(3, pep.Status().PermitCacheEntries);
+            // Touching "a" leaves "b" the least recently used ...
+            Assert.True(Hit("a"));
+            // ... so "d", past the cap, evicts "b" and nothing else.
+            Assert.False(Hit("d"));
+            Assert.Equal(3, pep.Status().PermitCacheEntries);
+            Assert.True(Hit("c"));
+            Assert.True(Hit("a"));
+            Assert.True(Hit("d"));
+            // Least to most recent is now c, a, d: "b" comes back and evicts
+            // "c", and "a" and "d" still hit.
+            Assert.False(Hit("b"));
+            Assert.True(Hit("a"));
+            Assert.True(Hit("d"));
+            Assert.True(Hit("b"));
+            Assert.False(Hit("c"));
+            Assert.Equal(3, pep.Status().PermitCacheEntries);
+            Assert.Equal(6, Evaluations());
+        }
+        finally
+        {
+            pep.Close();
+        }
     }
 
     [Fact]
@@ -72,8 +120,10 @@ public class PermitCacheTests
         Assert.NotNull(cache.Get("old", 99 * Ms));
         Assert.Null(cache.Get("old", 100 * Ms));
         Assert.Equal(2, cache.Count);
+        // The sweep alone drops "mid": nothing has read it since it expired.
         cache.Sweep(160 * Ms);
-        Assert.Equal(new[] { "new" }, Keys(cache));
+        Assert.Equal(1, cache.Count);
+        Assert.NotNull(cache.Get("new", 160 * Ms));
         cache.Sweep(190 * Ms);
         Assert.Equal(0, cache.Count);
     }
@@ -85,9 +135,12 @@ public class PermitCacheTests
         long g = cache.Generation;
         cache.Put("expired", Permit(), 0, g);
         cache.Put("live", Permit(), 80 * Ms, g);
+        // The hit makes "live" the least recently used: an eviction by
+        // recency alone would take it.
         Assert.NotNull(cache.Get("expired", 10 * Ms));
         cache.Put("next", Permit(), 120 * Ms, g);
-        Assert.Equal(new[] { "next", "live" }, Keys(cache));
+        Assert.Equal(2, cache.Count);
+        Assert.Equal(new[] { "live", "next" }, Present(cache, 120 * Ms, "expired", "live", "next"));
     }
 
     [Fact]
@@ -147,6 +200,12 @@ public class PermitCacheTests
         Assert.Empty(errors);
         Assert.Equal(0, over);
         Assert.InRange(cache.Count, 1, 64);
-        Assert.Equal(cache.Count, Keys(cache).Distinct().Count());
+        // Every entry the cache counts is one it answers for, once: the
+        // recency list and the index agree.
+        int count = cache.Count;
+        string[] every = Enumerable.Range(0, 16)
+            .SelectMany(t => Enumerable.Range(0, 200).Select(i => "k" + t + "-" + i)).ToArray();
+        Assert.Equal(count, Present(cache, 4000 * Ms, every).Count);
+        Assert.Equal(count, cache.Count);
     }
 }

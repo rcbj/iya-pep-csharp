@@ -306,6 +306,8 @@ public sealed class Script
     // When set, the evaluation's answer is decided from its body (the
     // concurrency tests answer each subject differently).
     public Func<JNode, bool>? Decides;
+    // When set, the evaluation is answered 302 with this Location.
+    public string? EvaluationRedirect;
 
     /// <summary>How long to hold this answer. The caller holds <see cref="Gate"/>.</summary>
     public int DelayFor(string path)
@@ -435,6 +437,10 @@ public sealed class Script
         if (request.Method == "POST" && path == "/xacml/pip")
         {
             return (200, PipAnswer, new List<(string, string)> { ("Content-Type", "application/xml") });
+        }
+        if (request.Method == "POST" && path == "/access/v1/evaluation" && EvaluationRedirect is not null)
+        {
+            return (302, "", new List<(string, string)> { ("Location", EvaluationRedirect) });
         }
         if (request.Method == "POST" && path == "/access/v1/evaluation")
         {
@@ -729,6 +735,7 @@ public sealed class Stub : IDisposable
     {
         200 => "OK",
         201 => "Created",
+        302 => "Found",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
