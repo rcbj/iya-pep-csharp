@@ -299,6 +299,27 @@ public sealed class Script
     public string PipAnswer = "";
     public int RegisterStatus = 201;
     public int EvaluationDelayMs;
+    // Per-request delays, taken in arrival order when the request is
+    // recorded, so a test can make one answer slow and the next one fast.
+    public Queue<int> EvaluationDelays { get; } = new();
+    public Queue<int> PolicyDelays { get; } = new();
+    // When set, the evaluation's answer is decided from its body (the
+    // concurrency tests answer each subject differently).
+    public Func<JNode, bool>? Decides;
+
+    /// <summary>How long to hold this answer. The caller holds <see cref="Gate"/>.</summary>
+    public int DelayFor(string path)
+    {
+        if (path.EndsWith("/access/v1/evaluation", StringComparison.Ordinal))
+        {
+            return EvaluationDelays.Count > 0 ? EvaluationDelays.Dequeue() : EvaluationDelayMs;
+        }
+        if (path.EndsWith("/xacml/pep/policies", StringComparison.Ordinal))
+        {
+            return PolicyDelays.Count > 0 ? PolicyDelays.Dequeue() : 0;
+        }
+        return 0;
+    }
 
     public (int Status, string Body, List<(string, string)> Headers) Answer(Seen request, int[] tokens, bool[] nonceAsked)
     {
@@ -420,6 +441,10 @@ public sealed class Script
             Scripted? scripted = Evaluations.Count > 0 ? Evaluations.Dequeue() : null;
             int status = scripted is null ? EvaluationStatus : scripted.Status;
             JNode? value = scripted is null ? EvaluationBody : scripted.Body;
+            if (scripted is null && Decides is not null)
+            {
+                value = BoolDecision(Decides(request.Json() ?? JNode.Object()));
+            }
             (int code, string text, List<(string, string)> headers) = Json(status, value);
             if (scripted is not null)
             {
@@ -616,18 +641,10 @@ public sealed class Stub : IDisposable
                     }
                     byte[] raw = length == 0 ? Array.Empty<byte>() : ReadExact(stream, length);
                     var seen = new Seen(request[0], path, query, headers, Encoding.UTF8.GetString(raw));
-                    (int status, string responseBody, List<(string, string)> extra) = Record(seen);
-                    if (path.EndsWith("/access/v1/evaluation", StringComparison.Ordinal))
+                    (int status, string responseBody, List<(string, string)> extra, int delay) = Record(seen);
+                    if (delay > 0)
                     {
-                        int delay;
-                        lock (Script.Gate)
-                        {
-                            delay = Script.EvaluationDelayMs;
-                        }
-                        if (delay > 0)
-                        {
-                            Thread.Sleep(delay);
-                        }
+                        Thread.Sleep(delay);
                     }
                     byte[] data = Encoding.UTF8.GetBytes(responseBody);
                     var writer = new StringBuilder();
@@ -651,7 +668,7 @@ public sealed class Stub : IDisposable
         }
     }
 
-    (int, string, List<(string, string)>) Record(Seen seen)
+    (int, string, List<(string, string)>, int) Record(Seen seen)
     {
         lock (_seenLock)
         {
@@ -664,7 +681,7 @@ public sealed class Stub : IDisposable
             (int status, string body, List<(string, string)> headers) = Script.Answer(seen, tokens, asked);
             _tokens = tokens[0];
             _nonceAsked = asked[0];
-            return (status, body, headers);
+            return (status, body, headers, Script.DelayFor(seen.Path));
         }
     }
 

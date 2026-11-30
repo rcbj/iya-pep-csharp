@@ -12,12 +12,14 @@ public sealed class PepConfig
     public const long DefaultHeartbeatIntervalMs = 30_000;
     public const long DefaultTimeoutMs = 10_000;
     public const long MaxPermitCacheMs = 60_000;
+    public const long DefaultPermitCacheMaxEntries = 10_000;
+    public const long MaxPermitCacheMaxEntries = 1_000_000;
 
     static readonly HashSet<string> Known = new(StringComparer.Ordinal)
     {
         "name", "mode", "assertionKey", "clientId", "pdpUrl", "application",
         "pollIntervalMs", "fallbackPollMs", "heartbeatIntervalMs", "decisionRecords",
-        "permitCacheMs", "signals", "supportedObligations", "tlsCa", "timeoutMs",
+        "permitCacheMs", "permitCacheMaxEntries", "signals", "supportedObligations", "tlsCa", "timeoutMs",
     };
 
     public string Name { get; set; }
@@ -31,6 +33,8 @@ public sealed class PepConfig
     public long HeartbeatIntervalMs { get; set; } = DefaultHeartbeatIntervalMs;
     public bool DecisionRecords { get; set; } = true;
     public long PermitCacheMs { get; set; }
+    /// <summary>The most Permits the central-mode cache holds; the least recently used goes first.</summary>
+    public long PermitCacheMaxEntries { get; set; } = DefaultPermitCacheMaxEntries;
     public bool Signals { get; set; }
     public List<string> SupportedObligations { get; set; } = new();
     public string TlsCa { get; set; } = "";
@@ -84,6 +88,7 @@ public sealed class PepConfig
         config.HeartbeatIntervalMs = Number(section, "heartbeatIntervalMs", DefaultHeartbeatIntervalMs);
         config.DecisionRecords = Flag(section, "decisionRecords", true);
         config.PermitCacheMs = Number(section, "permitCacheMs", 0);
+        config.PermitCacheMaxEntries = Number(section, "permitCacheMaxEntries", DefaultPermitCacheMaxEntries);
         config.Signals = Flag(section, "signals", false);
         config.SupportedObligations = Obligations(section.Get("supportedObligations"));
         config.TlsCa = Text(section, "tlsCa", "");
@@ -121,6 +126,10 @@ public sealed class PepConfig
         if (PermitCacheMs > MaxPermitCacheMs)
         {
             throw new PepException("config", "pep.permitCacheMs must be at most " + MaxPermitCacheMs);
+        }
+        if (PermitCacheMaxEntries < 1 || PermitCacheMaxEntries > MaxPermitCacheMaxEntries)
+        {
+            throw new PepException("config", "pep.permitCacheMaxEntries must be from 1 to " + MaxPermitCacheMaxEntries);
         }
         if (PermitCacheMs > 0 && Mode == Mode.Local)
         {

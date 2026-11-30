@@ -29,29 +29,31 @@ public sealed class Pep
     readonly SortedDictionary<string, string> _problems = new(StringComparer.Ordinal);
     readonly object _streamLock = new();
     readonly object _wake = new();
-    readonly object _permitsLock = new();
-    readonly Dictionary<string, CachedPermit> _permits = new(StringComparer.Ordinal);
+    readonly PermitCache _permits;
     readonly object _rootsLock = new();
     readonly object _identityLock = new();
     readonly object _heldLock = new();
     readonly object _workerLock = new();
+    // Serialises every pull (the worker's and PullNow's), so that a slower,
+    // older answer can never replace a newer policy.
+    readonly object _pullLock = new();
 
     bool _registered;
     bool _serviceFailing;
     EventStream _eventStream;
-    bool _wakeStop;
     bool _wakePull;
     string _catalogueToken = "";
     HashSet<string> _subjectRoots = new(StringComparer.Ordinal);
     string _identity = "";
     Held? _held;
-    Thread? _worker;
+    Worker? _worker;
 
     Pep(PepConfig config, Credential credential)
     {
         _config = config;
         _credential = credential;
         _records = new Records(SigningKey.RandomId());
+        _permits = new PermitCache(config.PermitCacheMaxEntries, config.PermitCacheMs);
         _eventStream = config.Signals ? EventStream.Down : EventStream.None;
     }
 
@@ -80,17 +82,14 @@ public sealed class Pep
             {
                 return;
             }
-            lock (_wake)
-            {
-                _wakeStop = false;
-            }
             lock (_timingLock)
             {
                 _timing.Started = MonoNs();
             }
             Register();
             Pull();
-            var thread = new Thread(Run)
+            var worker = new Worker();
+            var thread = new Thread(() => Run(worker))
             {
                 IsBackground = true,
                 Name = "iya-pep " + _config.Name,
@@ -103,28 +102,35 @@ public sealed class Pep
             {
                 throw new PepException("config", "the PEP's thread could not start: " + error.Message);
             }
-            _worker = thread;
+            worker.Thread = thread;
+            _worker = worker;
         }
     }
 
     public void Stop()
     {
-        Thread? thread;
+        // The stop is sent to THIS worker's own flag, never to a shared one:
+        // a Start that runs between the hand-over below and the signal starts
+        // a new worker with a flag of its own, and cannot un-stop this one.
+        Worker? worker;
         lock (_workerLock)
         {
-            thread = _worker;
+            worker = _worker;
             _worker = null;
         }
-        if (thread is null)
+        if (worker is null)
         {
             return;
         }
         lock (_wake)
         {
-            _wakeStop = true;
+            worker.StopAsked = true;
             Monitor.PulseAll(_wake);
         }
-        thread.Join();
+        if (worker.Thread is not null && worker.Thread != Thread.CurrentThread)
+        {
+            worker.Thread.Join();
+        }
     }
 
     public void Close() => Stop();
@@ -227,10 +233,7 @@ public sealed class Pep
         {
             _timing.LastEvent = MonoNs();
         }
-        lock (_permitsLock)
-        {
-            _permits.Clear();
-        }
+        ClearPermits();
         lock (_wake)
         {
             _wakePull = true;
@@ -343,10 +346,7 @@ public sealed class Pep
         status.EventsIgnored = _counters.Get("events_ignored");
         status.RecordsShipped = shipped;
         status.RecordsDropped = dropped;
-        lock (_permitsLock)
-        {
-            status.PermitCacheEntries = _permits.Count;
-        }
+        status.PermitCacheEntries = _permits.Count;
         status.PermitCacheHits = _counters.Get("permit_cache_hits");
         long total = _counters.Get("decision_micros_total");
         status.MeanDecisionMicros = decisions == 0 ? 0 : total / decisions;
@@ -402,7 +402,7 @@ public sealed class Pep
         }
     }
 
-    void Run()
+    void Run(Worker me)
     {
         long now = MonoNs();
         long nextHeartbeat = now;
@@ -418,7 +418,7 @@ public sealed class Pep
             lock (_wake)
             {
                 long deadline = MonoNs() + TickNs;
-                while (!_wakeStop && !_wakePull && MonoNs() < deadline)
+                while (!me.StopAsked && !_wakePull && MonoNs() < deadline)
                 {
                     long remain = deadline - MonoNs();
                     if (remain <= 0)
@@ -427,7 +427,7 @@ public sealed class Pep
                     }
                     Monitor.Wait(_wake, TimeSpan.FromMilliseconds(remain / 1_000_000.0));
                 }
-                if (_wakeStop)
+                if (me.StopAsked)
                 {
                     break;
                 }
@@ -435,6 +435,7 @@ public sealed class Pep
                 _wakePull = false;
             }
             now = MonoNs();
+            _permits.Sweep(now);
             if (now >= nextKey)
             {
                 nextKey = now + KeyCheckNs;
@@ -610,12 +611,11 @@ public sealed class Pep
             {
                 _serviceFailing = true;
             }
-            lock (_permitsLock)
-            {
-                _permits.Clear();
-            }
+            ClearPermits();
         }
     }
+
+    void ClearPermits() => _permits.Clear();
 
     bool Heartbeat()
     {
@@ -713,6 +713,14 @@ public sealed class Pep
     }
 
     bool PullCounted()
+    {
+        lock (_pullLock)
+        {
+            return PullCountedLocked();
+        }
+    }
+
+    bool PullCountedLocked()
     {
         bool changed;
         try
@@ -824,6 +832,7 @@ public sealed class Pep
         long cacheFor = _config.PermitCacheMs;
         string cacheKey = body.Dump();
         var asked = new Central(body, cacheKey, cacheFor, _config.Base() + "/access/v1/evaluation");
+        asked.Generation = _permits.Generation;
         bool failing;
         lock (_flags)
         {
@@ -831,19 +840,12 @@ public sealed class Pep
         }
         if (cacheFor > 0 && !failing)
         {
-            lock (_permitsLock)
+            Decision? cached = _permits.Get(cacheKey, MonoNs());
+            if (cached is not null)
             {
-                if (_permits.TryGetValue(cacheKey, out CachedPermit? cached))
-                {
-                    long elapsed = (MonoNs() - cached.At) / 1_000_000;
-                    if (elapsed < cacheFor)
-                    {
-                        _counters.Inc("permit_cache_hits");
-                        asked.Cached = cached.Decision.Copy();
-                        return asked;
-                    }
-                    _permits.Remove(cacheKey);
-                }
+                _counters.Inc("permit_cache_hits");
+                asked.Cached = cached;
+                return asked;
             }
         }
         return asked;
@@ -929,10 +931,10 @@ public sealed class Pep
         }
         if (cacheFor > 0 && decision.IsPermit)
         {
-            lock (_permitsLock)
-            {
-                _permits[cacheKey] = new CachedPermit(MonoNs(), decision.Copy());
-            }
+            // A clear (a policy event, a failing service) while this
+            // evaluation was in flight means its Permit may already be stale:
+            // it answers this caller, and is not remembered.
+            _permits.Put(cacheKey, decision, MonoNs(), asked.Generation);
         }
         return decision;
     }
@@ -1116,6 +1118,7 @@ public sealed class Pep
         public long CacheFor { get; }
         public string Url { get; }
         public Decision? Cached { get; set; }
+        public long Generation { get; set; }
 
         public Central(JNode body, string cacheKey, long cacheFor, string url)
         {
@@ -1126,16 +1129,11 @@ public sealed class Pep
         }
     }
 
-    sealed class CachedPermit
+    /// <summary>One worker thread and the stop flag that is its alone.</summary>
+    sealed class Worker
     {
-        public long At { get; }
-        public Decision Decision { get; }
-
-        public CachedPermit(long at, Decision decision)
-        {
-            At = at;
-            Decision = decision;
-        }
+        public Thread? Thread;
+        public bool StopAsked; // guarded by _wake
     }
 
     sealed class Counters
