@@ -129,12 +129,64 @@ public sealed class Pep
 
     public void Close() => Stop();
 
+    /// <summary>
+    /// <see cref="Start"/>, off the caller's thread: registration and the
+    /// first pull are network calls. A token cancelled before the work begins
+    /// throws <see cref="OperationCanceledException"/> and starts nothing.
+    /// </summary>
+    public Task StartAsync(CancellationToken cancel = default)
+    {
+        if (cancel.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancel);
+        }
+        return Task.Run(Start, cancel);
+    }
+
+    /// <summary>
+    /// <see cref="Stop"/>, off the caller's thread: the PEP's thread ships its
+    /// last decision records before it ends. Cancelling stops the WAIT, not
+    /// the stop: the thread is told to end either way and finishes on its own.
+    /// </summary>
+    public Task StopAsync(CancellationToken cancel = default)
+    {
+        Task stopping = Task.Run(Stop);
+        return cancel.CanBeCanceled ? stopping.WaitAsync(cancel) : stopping;
+    }
+
     public Decision Decide(Subject subject, Access access)
     {
         long began = MonoNs();
         Decision decision = Guarded(
             () => _config.Mode == Mode.Central ? DecideCentral(subject, access) : DecideLocal(subject, access),
             why => Note("decide", why));
+        return Counted(began, decision);
+    }
+
+    /// <summary>
+    /// <see cref="Decide"/> without blocking the caller: in <c>central</c>
+    /// mode the token request and the evaluation are awaited HTTP calls, and
+    /// in <c>local</c> mode (which may ask the PIP) the decision runs on the
+    /// thread pool. It never fails: every failure is Unavailable, as for
+    /// <see cref="Decide"/>. The one exception is <paramref name="cancel"/>:
+    /// a cancelled caller gets <see cref="OperationCanceledException"/>, and
+    /// nothing is counted.
+    /// </summary>
+    public async Task<Decision> DecideAsync(Subject subject, Access access, CancellationToken cancel = default)
+    {
+        cancel.ThrowIfCancellationRequested();
+        long began = MonoNs();
+        Decision decision = await GuardedAsync(
+            () => _config.Mode == Mode.Central
+                ? DecideCentralAsync(subject, access, cancel)
+                : Task.Run(() => DecideLocal(subject, access), cancel),
+            why => Note("decide", why),
+            cancel).ConfigureAwait(false);
+        return Counted(began, decision);
+    }
+
+    Decision Counted(long began, Decision decision)
+    {
         long micros = (MonoNs() - began) / 1_000;
         if (micros < 0)
         {
@@ -307,6 +359,35 @@ public sealed class Pep
         try
         {
             return decide();
+        }
+        catch (Exception thrown)
+        {
+            string what = thrown.Message;
+            if (string.IsNullOrEmpty(what))
+            {
+                what = "a panic";
+            }
+            string why = "the PEP failed while deciding: " + what;
+            note(why);
+            return Decision.Unavailable(why);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Guarded"/> for an awaited decision. Anything thrown, on
+    /// either side of an await, is Unavailable; only the caller's own
+    /// cancellation propagates.
+    /// </summary>
+    public static async Task<Decision> GuardedAsync(Func<Task<Decision>> decide, Action<string> note,
+        CancellationToken cancel = default)
+    {
+        try
+        {
+            return await decide().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception thrown)
         {
@@ -690,6 +771,50 @@ public sealed class Pep
 
     Decision DecideCentral(Subject subject, Access access)
     {
+        Central asked = PrepareCentral(subject, access);
+        if (asked.Cached is not null)
+        {
+            return asked.Cached;
+        }
+        Answer answer;
+        try
+        {
+            answer = _credential.Call(Audience.Access, "POST", asked.Url, "application/json", new List<Field>(), Body.JsonBody(asked.Body));
+        }
+        catch (PepException error)
+        {
+            ServiceFailed();
+            return Decision.Unavailable("the service could not be asked: " + error.Message);
+        }
+        return AnsweredCentral(asked, answer);
+    }
+
+    /// <summary>The same evaluation as <see cref="DecideCentral"/>, with every HTTP call awaited.</summary>
+    async Task<Decision> DecideCentralAsync(Subject subject, Access access, CancellationToken cancel)
+    {
+        Central asked = PrepareCentral(subject, access);
+        if (asked.Cached is not null)
+        {
+            return asked.Cached;
+        }
+        Answer answer;
+        try
+        {
+            answer = await _credential
+                .CallAsync(Audience.Access, "POST", asked.Url, "application/json", new List<Field>(), Body.JsonBody(asked.Body), cancel)
+                .ConfigureAwait(false);
+        }
+        catch (PepException error)
+        {
+            ServiceFailed();
+            return Decision.Unavailable("the service could not be asked: " + error.Message);
+        }
+        return AnsweredCentral(asked, answer);
+    }
+
+    /// <summary>The evaluation body, or a cached Permit that answers it.</summary>
+    Central PrepareCentral(Subject subject, Access access)
+    {
         HashSet<string> roots;
         lock (_rootsLock)
         {
@@ -698,6 +823,7 @@ public sealed class Pep
         JNode body = Bodies.EvaluationBody(DeclaredOnly(subject, roots), access, _config.Application, _config.SupportedObligations);
         long cacheFor = _config.PermitCacheMs;
         string cacheKey = body.Dump();
+        var asked = new Central(body, cacheKey, cacheFor, _config.Base() + "/access/v1/evaluation");
         bool failing;
         lock (_flags)
         {
@@ -713,23 +839,21 @@ public sealed class Pep
                     if (elapsed < cacheFor)
                     {
                         _counters.Inc("permit_cache_hits");
-                        return cached.Decision.Copy();
+                        asked.Cached = cached.Decision.Copy();
+                        return asked;
                     }
                     _permits.Remove(cacheKey);
                 }
             }
         }
-        string url = _config.Base() + "/access/v1/evaluation";
-        Answer answer;
-        try
-        {
-            answer = _credential.Call(Audience.Access, "POST", url, "application/json", new List<Field>(), Body.JsonBody(body));
-        }
-        catch (PepException error)
-        {
-            ServiceFailed();
-            return Decision.Unavailable("the service could not be asked: " + error.Message);
-        }
+        return asked;
+    }
+
+    /// <summary>The service's answer to an evaluation, as a decision.</summary>
+    Decision AnsweredCentral(Central asked, Answer answer)
+    {
+        long cacheFor = asked.CacheFor;
+        string cacheKey = asked.CacheKey;
         JNode? json = answer.Json();
         if (json is not { IsObject: true })
         {
@@ -983,6 +1107,23 @@ public sealed class Pep
         public long? LastHeartbeat;
         public long? NextHeartbeat;
         public long? LastEvent;
+    }
+
+    sealed class Central
+    {
+        public JNode Body { get; }
+        public string CacheKey { get; }
+        public long CacheFor { get; }
+        public string Url { get; }
+        public Decision? Cached { get; set; }
+
+        public Central(JNode body, string cacheKey, long cacheFor, string url)
+        {
+            Body = body;
+            CacheKey = cacheKey;
+            CacheFor = cacheFor;
+            Url = url;
+        }
     }
 
     sealed class CachedPermit
