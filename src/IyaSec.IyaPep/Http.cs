@@ -92,68 +92,9 @@ public sealed class Http
     {
         try
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || string.IsNullOrEmpty(uri.Host))
-            {
-                throw new PepException("transport", url + ": the URL has no host");
-            }
-            var request = new HttpRequestMessage(new HttpMethod(method), uri);
-            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-            if (headers is not null)
-            {
-                foreach (Field header in headers)
-                {
-                    request.Headers.TryAddWithoutValidation(header.Name, header.Value);
-                }
-            }
-            if (body is null)
-            {
-                if (method == "POST")
-                {
-                    request.Content = new ByteArrayContent(Array.Empty<byte>());
-                }
-            }
-            else if (body.Kind == "json")
-            {
-                string json = body.Json is null ? "null" : body.Json.Dump();
-                request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(json));
-                request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-            }
-            else if (body.Kind == "form")
-            {
-                request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(EncodeForm(body.Form)));
-                request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
-            }
-            else
-            {
-                request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body.Xml ?? ""));
-                request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml");
-            }
+            using HttpRequestMessage request = Request(method, url, headers, body);
             using HttpResponseMessage response = _client.Send(request, HttpCompletionOption.ResponseHeadersRead);
-            var answer = new Answer
-            {
-                Status = (int)response.StatusCode,
-                ContentType = response.Content.Headers.ContentType?.ToString() ?? "",
-            };
-            if (response.Headers.TryGetValues("DPoP-Nonce", out IEnumerable<string>? nonces))
-            {
-                answer.DpopNonce = string.Join(", ", nonces);
-            }
-            if (response.Headers.ETag is not null)
-            {
-                answer.Etag = response.Headers.ETag.ToString();
-            }
-            else if (response.Headers.TryGetValues("ETag", out IEnumerable<string>? etags))
-            {
-                answer.Etag = string.Join(", ", etags);
-            }
-            if (response.Headers.WwwAuthenticate is not null && response.Headers.WwwAuthenticate.Count > 0)
-            {
-                answer.WwwAuthenticate = string.Join(", ", response.Headers.WwwAuthenticate);
-            }
-            else if (response.Headers.TryGetValues("WWW-Authenticate", out IEnumerable<string>? challenges))
-            {
-                answer.WwwAuthenticate = string.Join(", ", challenges);
-            }
+            Answer answer = Head(response);
             using Stream stream = response.Content.ReadAsStream();
             var buffer = new byte[MaxBody + 1];
             int read = 0;
@@ -166,12 +107,7 @@ public sealed class Http
                 }
                 read += n;
             }
-            if (read > MaxBody)
-            {
-                throw new PepException("transport", url + " answered more than " + MaxBody + " bytes");
-            }
-            answer.Body = Encoding.UTF8.GetString(buffer, 0, read);
-            return answer;
+            return Finish(answer, url, buffer, read);
         }
         catch (PepException)
         {
@@ -179,13 +115,143 @@ public sealed class Http
         }
         catch (Exception error)
         {
-            string message = error.Message;
-            if (string.IsNullOrEmpty(message))
-            {
-                message = error.GetType().Name;
-            }
-            throw new PepException("transport", url + ": " + message);
+            throw Transport(url, error);
         }
+    }
+
+    /// <summary>
+    /// <see cref="Send"/> without blocking a thread: the request, the headers
+    /// and the body are all awaited. A cancelled <paramref name="cancel"/>
+    /// throws <see cref="OperationCanceledException"/>; the client's own
+    /// timeout is a transport failure, as it is for <see cref="Send"/>.
+    /// </summary>
+    public async Task<Answer> SendAsync(string method, string url, List<Field>? headers, Body? body,
+        CancellationToken cancel = default)
+    {
+        try
+        {
+            using HttpRequestMessage request = Request(method, url, headers, body);
+            using HttpResponseMessage response = await _client
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel)
+                .ConfigureAwait(false);
+            Answer answer = Head(response);
+            using Stream stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false);
+            var buffer = new byte[MaxBody + 1];
+            int read = 0;
+            while (read <= MaxBody)
+            {
+                int n = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read), cancel).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    break;
+                }
+                read += n;
+            }
+            return Finish(answer, url, buffer, read);
+        }
+        catch (PepException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error)
+        {
+            throw Transport(url, error);
+        }
+    }
+
+    static HttpRequestMessage Request(string method, string url, List<Field>? headers, Body? body)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || string.IsNullOrEmpty(uri.Host))
+        {
+            throw new PepException("transport", url + ": the URL has no host");
+        }
+        var request = new HttpRequestMessage(new HttpMethod(method), uri);
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        if (headers is not null)
+        {
+            foreach (Field header in headers)
+            {
+                request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+            }
+        }
+        if (body is null)
+        {
+            if (method == "POST")
+            {
+                request.Content = new ByteArrayContent(Array.Empty<byte>());
+            }
+        }
+        else if (body.Kind == "json")
+        {
+            string json = body.Json is null ? "null" : body.Json.Dump();
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(json));
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        }
+        else if (body.Kind == "form")
+        {
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(EncodeForm(body.Form)));
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
+        }
+        else
+        {
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body.Xml ?? ""));
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml");
+        }
+        return request;
+    }
+
+    static Answer Head(HttpResponseMessage response)
+    {
+        var answer = new Answer
+        {
+            Status = (int)response.StatusCode,
+            ContentType = response.Content.Headers.ContentType?.ToString() ?? "",
+        };
+        if (response.Headers.TryGetValues("DPoP-Nonce", out IEnumerable<string>? nonces))
+        {
+            answer.DpopNonce = string.Join(", ", nonces);
+        }
+        if (response.Headers.ETag is not null)
+        {
+            answer.Etag = response.Headers.ETag.ToString();
+        }
+        else if (response.Headers.TryGetValues("ETag", out IEnumerable<string>? etags))
+        {
+            answer.Etag = string.Join(", ", etags);
+        }
+        if (response.Headers.WwwAuthenticate is not null && response.Headers.WwwAuthenticate.Count > 0)
+        {
+            answer.WwwAuthenticate = string.Join(", ", response.Headers.WwwAuthenticate);
+        }
+        else if (response.Headers.TryGetValues("WWW-Authenticate", out IEnumerable<string>? challenges))
+        {
+            answer.WwwAuthenticate = string.Join(", ", challenges);
+        }
+        return answer;
+    }
+
+    static Answer Finish(Answer answer, string url, byte[] buffer, int read)
+    {
+        if (read > MaxBody)
+        {
+            throw new PepException("transport", url + " answered more than " + MaxBody + " bytes");
+        }
+        answer.Body = Encoding.UTF8.GetString(buffer, 0, read);
+        return answer;
+    }
+
+    static PepException Transport(string url, Exception error)
+    {
+        string message = error.Message;
+        if (string.IsNullOrEmpty(message))
+        {
+            message = error.GetType().Name;
+        }
+        return new PepException("transport", url + ": " + message);
     }
 
     public static string Htu(string? url)

@@ -226,24 +226,14 @@ public sealed class PepConfig
         {
             return fallback;
         }
-        if (!value.IsNumber)
+        // As Rust's as_u64: an integer literal only. 15000.0 and 1.5e4 are
+        // refused even where their value is whole, as are negatives and
+        // anything past the range.
+        if (!value.IsNumber || !value.IsIntegral || value.Int < 0 || value.Int > long.MaxValue)
         {
             throw new PepException("config", "pep." + key + " must be a non-negative integer");
         }
-        if (value.IsIntegral)
-        {
-            if (value.Int < 0 || value.Int > long.MaxValue)
-            {
-                throw new PepException("config", "pep." + key + " must be a non-negative integer");
-            }
-            return (long)value.Int;
-        }
-        double number = value.Float;
-        if (double.IsNaN(number) || number < 0 || number > long.MaxValue || number != Math.Round(number))
-        {
-            throw new PepException("config", "pep." + key + " must be a non-negative integer");
-        }
-        return (long)number;
+        return (long)value.Int;
     }
 
     static bool Flag(JNode section, string key, bool fallback)

@@ -50,7 +50,10 @@ public sealed class Credential
     readonly object _tokenLock = new();
     readonly Held?[] _tokens = new Held?[3];
     readonly Refused?[] _refused = new Refused?[3];
-    readonly object[] _gates = { new(), new(), new() };
+    // One token request per audience at a time. A semaphore rather than a
+    // lock, so that the asynchronous path can wait for it without holding a
+    // thread, and the two paths share one gate.
+    readonly SemaphoreSlim[] _gates = { new(1, 1), new(1, 1), new(1, 1) };
     readonly object _nonceLock = new();
     readonly Dictionary<string, string> _nonces = new(StringComparer.Ordinal);
 
@@ -126,21 +129,16 @@ public sealed class Credential
         {
             return held;
         }
-        lock (_gates[audience.Index()])
+        SemaphoreSlim gate = _gates[audience.Index()];
+        gate.Wait();
+        try
         {
             held = Fresh(audience);
             if (held is not null)
             {
                 return held;
             }
-            lock (_tokenLock)
-            {
-                Refused? refused = _refused[audience.Index()];
-                if (refused is not null && DateTimeOffset.UtcNow.ToUnixTimeSeconds() < refused.Until && SecondsNow() < refused.Until)
-                {
-                    throw new PepException("refused", refused.Why);
-                }
-            }
+            HeldBack(audience);
             Held fetched;
             try
             {
@@ -148,62 +146,160 @@ public sealed class Credential
             }
             catch (PepException error)
             {
-                if (error.Code == "refused")
-                {
-                    lock (_tokenLock)
-                    {
-                        _refused[audience.Index()] = new Refused(SecondsNow() + RefusedHoldS, error.Detail);
-                    }
-                }
+                NoteRefusal(audience, error);
                 throw;
             }
+            return Keep(audience, fetched);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary><see cref="Token"/>, with the token request awaited rather than blocking.</summary>
+    public async Task<string> TokenAsync(Audience audience, CancellationToken cancel = default)
+    {
+        string? held = Fresh(audience);
+        if (held is not null)
+        {
+            return held;
+        }
+        SemaphoreSlim gate = _gates[audience.Index()];
+        await gate.WaitAsync(cancel).ConfigureAwait(false);
+        try
+        {
+            held = Fresh(audience);
+            if (held is not null)
+            {
+                return held;
+            }
+            HeldBack(audience);
+            Held fetched;
+            try
+            {
+                fetched = await FetchAsync(audience, cancel).ConfigureAwait(false);
+            }
+            catch (PepException error)
+            {
+                NoteRefusal(audience, error);
+                throw;
+            }
+            return Keep(audience, fetched);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    void HeldBack(Audience audience)
+    {
+        lock (_tokenLock)
+        {
+            Refused? refused = _refused[audience.Index()];
+            if (refused is not null && SecondsNow() < refused.Until)
+            {
+                throw new PepException("refused", refused.Why);
+            }
+        }
+    }
+
+    void NoteRefusal(Audience audience, PepException error)
+    {
+        if (error.Code == "refused")
+        {
             lock (_tokenLock)
             {
-                _tokens[audience.Index()] = fetched;
-                _refused[audience.Index()] = null;
+                _refused[audience.Index()] = new Refused(SecondsNow() + RefusedHoldS, error.Detail);
             }
-            return fetched.Value;
         }
+    }
+
+    string Keep(Audience audience, Held fetched)
+    {
+        lock (_tokenLock)
+        {
+            _tokens[audience.Index()] = fetched;
+            _refused[audience.Index()] = null;
+        }
+        return fetched.Value;
     }
 
     public Answer Call(Audience audience, string method, string url, string accept, List<Field>? extra, Body? body)
     {
         string role = audience.Scope();
-        bool nonceRetried = false;
-        bool tokenReplaced = false;
+        var retries = new Retries();
         while (true)
         {
             string token = Token(audience);
-            string? nonce = Nonce(url, role);
-            var headers = new List<Field>
+            Answer answer = _client.Send(method, url, CallHeaders(method, url, role, token, accept, extra), body);
+            if (!Again(audience, url, role, token, answer, retries))
             {
-                new("Authorization", "DPoP " + token),
-                new("DPoP", Proof(method, url, token, nonce)),
-                new("Accept", accept),
-            };
-            if (extra is not null)
-            {
-                headers.AddRange(extra);
+                return answer;
             }
-            Answer answer = _client.Send(method, url, headers, body);
-            RememberNonce(url, role, answer);
-            if (answer.Status == 401)
-            {
-                string challenge = (answer.WwwAuthenticate ?? "").ToLowerInvariant();
-                if (challenge.Contains("use_dpop_nonce", StringComparison.Ordinal) && !nonceRetried && !string.IsNullOrEmpty(answer.DpopNonce))
-                {
-                    nonceRetried = true;
-                    continue;
-                }
-                if (challenge.Contains("invalid_token", StringComparison.Ordinal) && !tokenReplaced)
-                {
-                    tokenReplaced = true;
-                    DropToken(audience, token);
-                    continue;
-                }
-            }
-            return answer;
         }
+    }
+
+    /// <summary>
+    /// <see cref="Call"/> without blocking a thread: the token request and the
+    /// call itself are awaited, with the same nonce and token retries.
+    /// </summary>
+    public async Task<Answer> CallAsync(Audience audience, string method, string url, string accept, List<Field>? extra,
+        Body? body, CancellationToken cancel = default)
+    {
+        string role = audience.Scope();
+        var retries = new Retries();
+        while (true)
+        {
+            string token = await TokenAsync(audience, cancel).ConfigureAwait(false);
+            Answer answer = await _client
+                .SendAsync(method, url, CallHeaders(method, url, role, token, accept, extra), body, cancel)
+                .ConfigureAwait(false);
+            if (!Again(audience, url, role, token, answer, retries))
+            {
+                return answer;
+            }
+        }
+    }
+
+    List<Field> CallHeaders(string method, string url, string role, string token, string accept, List<Field>? extra)
+    {
+        string? nonce = Nonce(url, role);
+        var headers = new List<Field>
+        {
+            new("Authorization", "DPoP " + token),
+            new("DPoP", Proof(method, url, token, nonce)),
+            new("Accept", accept),
+        };
+        if (extra is not null)
+        {
+            headers.AddRange(extra);
+        }
+        return headers;
+    }
+
+    /// <summary>Whether a call's answer asks for one more try: a fresh nonce once, a fresh token once.</summary>
+    bool Again(Audience audience, string url, string role, string token, Answer answer, Retries retries)
+    {
+        RememberNonce(url, role, answer);
+        if (answer.Status != 401)
+        {
+            return false;
+        }
+        string challenge = (answer.WwwAuthenticate ?? "").ToLowerInvariant();
+        if (challenge.Contains("use_dpop_nonce", StringComparison.Ordinal) && !retries.Nonce && !string.IsNullOrEmpty(answer.DpopNonce))
+        {
+            retries.Nonce = true;
+            return true;
+        }
+        if (challenge.Contains("invalid_token", StringComparison.Ordinal) && !retries.Token)
+        {
+            retries.Token = true;
+            DropToken(audience, token);
+            return true;
+        }
+        return false;
     }
 
     Held Fetch(Audience audience)
@@ -212,59 +308,97 @@ public sealed class Credential
         bool retried = false;
         while (true)
         {
-            string? nonce = Nonce(tokenUrl, "token");
-            string dpop = Proof("POST", tokenUrl, null, nonce);
-            var form = new List<Field>
+            (List<Field> headers, Body form) = Grant(audience, tokenUrl);
+            Answer answer = _client.Send("POST", tokenUrl, headers, form);
+            Held? held = Granted(audience, tokenUrl, answer, ref retried);
+            if (held is not null)
             {
-                new("grant_type", JwtBearer),
-                new("assertion", Assertion(tokenUrl)),
-                new("client_id", _clientId),
-                new("scope", audience.Scope()),
-                new("resource", _base + audience.Path()),
-            };
-            var headers = new List<Field>
-            {
-                new("DPoP", dpop),
-                new("Accept", "application/json"),
-            };
-            Answer answer = _client.Send("POST", tokenUrl, headers, Body.FormBody(form));
-            RememberNonce(tokenUrl, "token", answer);
-            JNode? json = answer.Json();
-            string error = Text(json, "error");
-            if (answer.Status == 400 && error == "use_dpop_nonce" && !retried && !string.IsNullOrEmpty(answer.DpopNonce))
-            {
-                retried = true;
-                continue;
+                return held;
             }
-            if (answer.Status != 200)
-            {
-                string description = Text(json, "error_description");
-                string message = ("the token endpoint refused " + audience.Scope() + " for " + _name + ": "
-                    + answer.Status + " " + error + " " + description).TrimEnd();
-                throw new PepException("refused", message);
-            }
-            string value = Text(json, "access_token");
-            if (string.IsNullOrEmpty(value))
-            {
-                throw new PepException("transport", "the token endpoint answered 200 without an access_token");
-            }
-            string kind = Text(json, "token_type");
-            if (!kind.Equals("dpop", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new PepException("refused", "the token endpoint issued a token that is not DPoP-bound");
-            }
-            long expiresIn = 60;
-            if (json is { IsObject: true })
-            {
-                JNode? expires = json.Get("expires_in");
-                if (expires is { IsIntegral: true } && expires.Int >= 0)
-                {
-                    expiresIn = (long)expires.Int;
-                }
-            }
-            long life = Math.Max(0, expiresIn - RenewBeforeS);
-            return new Held(value, SecondsNow() + life);
         }
+    }
+
+    async Task<Held> FetchAsync(Audience audience, CancellationToken cancel)
+    {
+        string tokenUrl = _base + TokenPath;
+        bool retried = false;
+        while (true)
+        {
+            (List<Field> headers, Body form) = Grant(audience, tokenUrl);
+            Answer answer = await _client.SendAsync("POST", tokenUrl, headers, form, cancel).ConfigureAwait(false);
+            Held? held = Granted(audience, tokenUrl, answer, ref retried);
+            if (held is not null)
+            {
+                return held;
+            }
+        }
+    }
+
+    (List<Field> Headers, Body Form) Grant(Audience audience, string tokenUrl)
+    {
+        string? nonce = Nonce(tokenUrl, "token");
+        string dpop = Proof("POST", tokenUrl, null, nonce);
+        var form = new List<Field>
+        {
+            new("grant_type", JwtBearer),
+            new("assertion", Assertion(tokenUrl)),
+            new("client_id", _clientId),
+            new("scope", audience.Scope()),
+            new("resource", _base + audience.Path()),
+        };
+        var headers = new List<Field>
+        {
+            new("DPoP", dpop),
+            new("Accept", "application/json"),
+        };
+        return (headers, Body.FormBody(form));
+    }
+
+    /// <summary>The token endpoint's answer: the token, null for one retry with its nonce, or a refusal.</summary>
+    Held? Granted(Audience audience, string tokenUrl, Answer answer, ref bool retried)
+    {
+        RememberNonce(tokenUrl, "token", answer);
+        JNode? json = answer.Json();
+        string error = Text(json, "error");
+        if (answer.Status == 400 && error == "use_dpop_nonce" && !retried && !string.IsNullOrEmpty(answer.DpopNonce))
+        {
+            retried = true;
+            return null;
+        }
+        if (answer.Status != 200)
+        {
+            string description = Text(json, "error_description");
+            string message = ("the token endpoint refused " + audience.Scope() + " for " + _name + ": "
+                + answer.Status + " " + error + " " + description).TrimEnd();
+            throw new PepException("refused", message);
+        }
+        string value = Text(json, "access_token");
+        if (string.IsNullOrEmpty(value))
+        {
+            throw new PepException("transport", "the token endpoint answered 200 without an access_token");
+        }
+        string kind = Text(json, "token_type");
+        if (!kind.Equals("dpop", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new PepException("refused", "the token endpoint issued a token that is not DPoP-bound");
+        }
+        long expiresIn = 60;
+        if (json is { IsObject: true })
+        {
+            JNode? expires = json.Get("expires_in");
+            if (expires is { IsIntegral: true } && expires.Int >= 0)
+            {
+                expiresIn = (long)expires.Int;
+            }
+        }
+        long life = Math.Max(0, expiresIn - RenewBeforeS);
+        return new Held(value, SecondsNow() + life);
+    }
+
+    sealed class Retries
+    {
+        public bool Nonce;
+        public bool Token;
     }
 
     string? Fresh(Audience audience)

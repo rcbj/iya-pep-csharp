@@ -298,6 +298,7 @@ public sealed class Script
     public bool ObligationsProfile;
     public string PipAnswer = "";
     public int RegisterStatus = 201;
+    public int EvaluationDelayMs;
 
     public (int Status, string Body, List<(string, string)> Headers) Answer(Seen request, int[] tokens, bool[] nonceAsked)
     {
@@ -616,6 +617,18 @@ public sealed class Stub : IDisposable
                     byte[] raw = length == 0 ? Array.Empty<byte>() : ReadExact(stream, length);
                     var seen = new Seen(request[0], path, query, headers, Encoding.UTF8.GetString(raw));
                     (int status, string responseBody, List<(string, string)> extra) = Record(seen);
+                    if (path.EndsWith("/access/v1/evaluation", StringComparison.Ordinal))
+                    {
+                        int delay;
+                        lock (Script.Gate)
+                        {
+                            delay = Script.EvaluationDelayMs;
+                        }
+                        if (delay > 0)
+                        {
+                            Thread.Sleep(delay);
+                        }
+                    }
                     byte[] data = Encoding.UTF8.GetBytes(responseBody);
                     var writer = new StringBuilder();
                     writer.Append("HTTP/1.1 ").Append(status).Append(' ').Append(Reason(status)).Append("\r\n");

@@ -27,9 +27,54 @@ pep.OnPolicyEvent(payload);
 pep.Stop();
 ```
 
-`PepConfig.FromJson` reads a library's `pep` section. JSON keys stay camelCase. `name` and `assertionKey` are required. Unknown members are refused. A zero that is a legal value stays zero.
+- **The subject** is a claims map the host library builds from its own sign-in. Only the claims the realm's catalogue declares are sent, because the service refuses an evaluation that names any other.
+- **`Decide` never fails, and every failure is a 403.** No policy held yet, a service that can't be reached or answers badly, an engine fault, or an exception while deciding is `Unavailable`, never a Permit; `Decision.HttpStatus` is 403 for it as for a Deny (200 only for a Permit).
+- **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
+- **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
 
-The PEP signs an RFC 7523 assertion with an EC P-256 or RSA (>= 2048) key and uses DPoP-bound tokens for `xacml:pep`, `xacml:pep-audit`, and `authzen:evaluate`. `KeyThumbprint()` is the RFC 7638 thumbprint so a host can refuse a key it already uses.
+### The async API
+
+For a host on ASP.NET Core or any other `async` code, as Rust's `start_async`, `decide_async` and `stop_async`:
+
+```csharp
+await pep.StartAsync(cancellationToken);
+Decision decision = await pep.DecideAsync(subject, access, cancellationToken);
+await pep.StopAsync(cancellationToken);
+```
+
+- **`DecideAsync`** holds no thread while it waits. In `central` mode the token request and the evaluation are awaited `HttpClient` calls, not the blocking ones run elsewhere. In `local` mode the decision is in process, and may ask the service's PIP, so it runs on the thread pool. Like `Decide` it never fails: every failure is `Unavailable`, the client's own `timeoutMs` included. The one exception is the caller's token. A cancelled caller gets `OperationCanceledException`, the request in flight is abandoned, and nothing is counted.
+- **`StartAsync`** registers and makes the first pull off the caller's thread. A token already cancelled starts nothing.
+- **`StopAsync`** tells the PEP's thread to end and waits, off the caller's thread, while it ships the last decision records. Cancelling stops the wait, not the stop.
+
+## The PEP's credential
+
+The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, the PEP:
+- signs an RFC 7523 self-assertion through the `sts-remote-pep` client;
+- gets a DPoP-bound token for each audience: `xacml:pep`, `xacml:pep-audit` and `authzen:evaluate`.
+
+The key is certified, and the PEP bound to its application, with iya-sts's `issue-pep-credential`. `KeyThumbprint()` is the RFC 7638 thumbprint, so the host library can refuse a configuration where the PEP's key is one of its own. `ReloadKey()` reads a rotated key at once; otherwise the file is checked every 30 s.
+
+## Configuration
+
+`PepConfig.FromJson` reads a library's `pep` section. JSON keys stay camelCase. Unknown members are refused. A zero that is a legal value stays zero. A number must be written as an integer: `15000.0` and `1.5e4` are refused, as Rust's `as_u64` refuses them.
+
+| Member | Default | |
+|---|---|---|
+| `name` | (required) | The PEP's service account. |
+| `mode` | `local` | `local` (pull the bound application's policies and decide in process) or `central` (ask the service for every decision). |
+| `assertionKey` | (required) | The path of the PEP's private key, in PEM. |
+| `clientId` | `sts-remote-pep` | |
+| `pdpUrl` | the library's issuer | The service, with `/realm/<id>`. |
+| `application` | the library's client | The application the PEP is bound to. |
+| `pollIntervalMs` | 15000 | `local` without a signal stream. |
+| `fallbackPollMs` | 300000 | `local` with one. |
+| `heartbeatIntervalMs` | 30000 | |
+| `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
+| `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `signals` | false | The host hands over `pep-policies-changed` events. |
+| `supportedObligations` | [] | Obligation types the application discharges. |
+| `tlsCa` | | PEM trust anchors for the service, added to the platform's roots. |
+| `timeoutMs` | 10000 | |
 
 ## Tests
 

@@ -43,6 +43,22 @@ public class ConfigTests
         Assert.Equal("", bare.Realm());
     }
 
+    [Fact]
+    public void A_number_written_with_a_fraction_or_exponent_is_refused_as_rust_as_u64_refuses_it()
+    {
+        foreach (string member in new[] { "pollIntervalMs", "fallbackPollMs", "heartbeatIntervalMs", "permitCacheMs", "timeoutMs" })
+        {
+            foreach (string written in new[] { "15000.0", "1.5e4", "15000.5", "-1" })
+            {
+                PepException caught = Assert.Throws<PepException>(() => Read("{\"" + member + "\":" + written + "}"));
+                Assert.Equal("config", caught.Code);
+                Assert.Contains(member + " must be a non-negative integer", caught.Detail);
+            }
+        }
+        Assert.Equal(15000, Read("{\"pollIntervalMs\":15000}").PollIntervalMs);
+        Assert.Equal(0, Read("{\"permitCacheMs\":0}").PermitCacheMs);
+    }
+
     static PepConfig Read(string extraObject)
     {
         using JsonDocument extra = JsonDocument.Parse(extraObject);
