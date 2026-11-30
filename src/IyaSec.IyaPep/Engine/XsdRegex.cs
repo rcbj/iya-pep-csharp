@@ -6,8 +6,27 @@ using System.Text.RegularExpressions;
 
 namespace IyaSec.IyaPep.Engine;
 
+/// <summary>
+/// XML Schema regular expressions, translated for .NET.
+/// <list type="bullet">
+/// <item>An XML Schema regex is anchored at both ends of the WHOLE string:
+/// the pattern is wrapped as <c>^(?:…)\z</c>, so <c>bc</c> matches neither
+/// <c>abcd</c> nor <c>"bc\n"</c> (<c>$</c> would accept a trailing newline).</item>
+/// <item>The engine is <see cref="RegexOptions.NonBacktracking"/> without
+/// <see cref="RegexOptions.ECMAScript"/>, so <c>\d</c> and <c>\w</c> are
+/// Unicode classes, as in the Rust package's <c>regex</c> crate, and matching
+/// is linear in the input.</item>
+/// <item>A backreference, lookaround or any other construct the
+/// non-backtracking engine cannot run is REFUSED, as the Rust package refuses
+/// them (its engine has none): a refusal is an Indeterminate.</item>
+/// <item>A match that times out is an Indeterminate processing error for
+/// that expression, never an exception out of the decision.</item>
+/// </list>
+/// </summary>
 public static class XsdRegex
 {
+    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(2);
+
     public static Regex? Compile(string pattern)
     {
         if (HasClassSubtraction(pattern))
@@ -56,20 +75,34 @@ public static class XsdRegex
                 translated.Append(other);
             }
         }
-        translated.Append(")$");
+        translated.Append(@")\z");
         try
         {
-            return new Regex(translated.ToString(), RegexOptions.ECMAScript | RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+            return new Regex(translated.ToString(), RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, Timeout);
         }
         catch (ArgumentException)
         {
+            return null;
+        }
+        catch (NotSupportedException)
+        {
+            // A backreference, lookaround, atomic group or conditional: the
+            // non-backtracking engine cannot run it, and the Rust package's
+            // engine has none of them either. Refused, never approximated.
             return null;
         }
     }
 
     public static bool Matches(Regex pattern, string subject)
     {
-        return pattern.IsMatch(subject);
+        try
+        {
+            return pattern.IsMatch(subject);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            throw Indet.Processing("the regular expression timed out");
+        }
     }
 
     static bool HasClassSubtraction(string pattern)

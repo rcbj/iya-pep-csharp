@@ -129,6 +129,20 @@ public class SigningTests
     }
 
     [Fact]
+    public void A_public_key_is_refused_at_load()
+    {
+        using var ec = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        PepException ecPublic = Assert.Throws<PepException>(() => SigningKey.FromPem(ec.ExportSubjectPublicKeyInfoPem()));
+        Assert.Equal("config", ecPublic.Code);
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        PepException rsaPublic = Assert.Throws<PepException>(() => SigningKey.FromPem(rsa.ExportSubjectPublicKeyInfoPem()));
+        Assert.Equal("config", rsaPublic.Code);
+        PepException pkcs1Public = Assert.Throws<PepException>(() => SigningKey.FromPem(rsa.ExportRSAPublicKeyPem()));
+        Assert.Equal("config", pkcs1Public.Code);
+        Assert.Null(SigningKey.PemThumbprint(ec.ExportSubjectPublicKeyInfoPem()));
+    }
+
+    [Fact]
     public void An_rsa_key_signs_rs256_and_has_a_stable_thumbprint()
     {
         SigningKey loaded = SigningKey.FromPem(Support.RsaPem(2048));
@@ -486,5 +500,43 @@ public class XsdRegexTests
         Assert.DoesNotMatch(XsdRegex.Compile("a|b")!, "ab");
         Assert.Matches(XsdRegex.Compile(@"\i\c*")!, "x-1");
         Assert.Null(XsdRegex.Compile("[a-z-[aeiou]]"));
+    }
+
+    [Fact]
+    public void A_trailing_newline_is_not_the_end()
+    {
+        System.Text.RegularExpressions.Regex re = XsdRegex.Compile("bc")!;
+        Assert.DoesNotMatch(re, "bc\n");
+        Assert.DoesNotMatch(XsdRegex.Compile("a|bc")!, "bc\n");
+    }
+
+    [Fact]
+    public void Digit_and_word_classes_are_unicode()
+    {
+        // ARABIC-INDIC DIGIT THREE and LATIN SMALL LETTER E WITH ACUTE.
+        Assert.Matches(XsdRegex.Compile(@"\d+")!, "12\u0663");
+        Assert.Matches(XsdRegex.Compile(@"\w+")!, "caf\u00e9");
+        Assert.DoesNotMatch(XsdRegex.Compile(@"\w+")!, "a b");
+    }
+
+    [Fact]
+    public void A_backreference_or_lookaround_is_refused()
+    {
+        Assert.Null(XsdRegex.Compile(@"(a)\1"));
+        Assert.Null(XsdRegex.Compile("a(?=b)"));
+        Assert.Null(XsdRegex.Compile("(?<!a)b"));
+    }
+
+    [Fact]
+    public void A_refused_pattern_is_an_indeterminate_processing_error()
+    {
+        var func = new Func(FuncKind.RegexpMatch, DataType.String, patternKind: PatternKind.Dynamic);
+        var args = new List<Bag>
+        {
+            Bag.One(DataType.String, new StrVal(@"(a)\1")),
+            Bag.One(DataType.String, new StrVal("aa")),
+        };
+        Indet refused = Assert.Throws<Indet>(() => Functions.Call(func, args));
+        Assert.Equal(StatusCode.ProcessingError, refused.Status);
     }
 }

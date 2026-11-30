@@ -26,6 +26,10 @@ public sealed class SigningKey
     public string Alg { get; }
     public string Thumbprint { get; }
 
+    /// <summary>
+    /// Reads a PEM PRIVATE key: PKCS #8, SEC 1 or PKCS #1. A public key, a
+    /// certificate or anything else is refused here, at load.
+    /// </summary>
     public static SigningKey FromPem(string? pem)
     {
         string text = pem ?? "";
@@ -34,6 +38,9 @@ public sealed class SigningKey
         {
             ec = ECDsa.Create();
             ec.ImportFromPem(text);
+            // ImportFromPem takes a PUBLIC KEY too; a key that cannot sign
+            // is refused here, at load, as the Rust package refuses it.
+            ec.ExportParameters(true);
         }
         catch (Exception)
         {
@@ -57,6 +64,8 @@ public sealed class SigningKey
         {
             rsa = RSA.Create();
             rsa.ImportFromPem(text);
+            // The same for RSA: a public key is not an assertion key.
+            rsa.ExportParameters(true);
         }
         catch (Exception)
         {

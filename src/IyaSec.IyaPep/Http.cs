@@ -24,32 +24,68 @@ public sealed class Http
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
+            // As the Rust package (try_proxy_from_env(false)): the back
+            // channel never goes through a proxy named by the environment.
+            UseProxy = false,
+            Proxy = null,
         };
         if (anchors is not null)
         {
             X509Certificate2Collection extra = anchors;
             handler.ServerCertificateCustomValidationCallback = (message, cert, chain, errors) =>
-            {
-                if (cert is null)
-                {
-                    return false;
-                }
-                if (errors == System.Net.Security.SslPolicyErrors.None)
-                {
-                    return true;
-                }
-                using var custom = new X509Chain();
-                custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-                custom.ChainPolicy.CustomTrustStore.AddRange(extra);
-                return custom.Build(cert);
-            };
+                Accept(extra, cert, chain, errors);
         }
         var client = new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(timeoutSeconds <= 0 ? 0.001 : timeoutSeconds),
         };
         return new Http(client);
+    }
+
+    const string ServerAuth = "1.3.6.1.5.5.7.3.1";
+
+    /// <summary>
+    /// The server certificate check when <c>tlsCa</c> is set: the anchors are
+    /// ADDED to the platform's roots, and nothing else is relaxed. A name
+    /// mismatch or a missing certificate is refused whatever the chain; a
+    /// chain the platform did not trust is rebuilt against the anchors, with
+    /// the intermediates the server sent and the serverAuth EKU required.
+    /// </summary>
+    internal static bool Accept(X509Certificate2Collection anchors, X509Certificate2? cert, X509Chain? chain,
+        System.Net.Security.SslPolicyErrors errors)
+    {
+        if (cert is null)
+        {
+            return false;
+        }
+        const System.Net.Security.SslPolicyErrors fatal =
+            System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch
+            | System.Net.Security.SslPolicyErrors.RemoteCertificateNotAvailable;
+        if ((errors & fatal) != 0)
+        {
+            return false;
+        }
+        if (errors == System.Net.Security.SslPolicyErrors.None)
+        {
+            return true;
+        }
+        using var custom = new X509Chain();
+        custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        custom.ChainPolicy.CustomTrustStore.AddRange(anchors);
+        custom.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid(ServerAuth));
+        if (chain is not null)
+        {
+            custom.ChainPolicy.ExtraStore.AddRange(chain.ChainPolicy.ExtraStore);
+            foreach (X509ChainElement element in chain.ChainElements)
+            {
+                if (!element.Certificate.RawData.AsSpan().SequenceEqual(cert.RawData))
+                {
+                    custom.ChainPolicy.ExtraStore.Add(element.Certificate);
+                }
+            }
+        }
+        return custom.Build(cert);
     }
 
     public Answer Send(string method, string url, List<Field>? headers, Body? body)
