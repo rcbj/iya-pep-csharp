@@ -1,0 +1,487 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+using System.Xml.Linq;
+using IyaSec.IyaPep.Engine;
+
+namespace IyaSec.IyaPep;
+
+/// <summary>Local mode: the bound application's policies, pulled, compiled, and decided in process.</summary>
+public static class Local
+{
+    public const string PipNs = "urn:sts:xacml:pip:1.0";
+    public const string XacmlNs = "urn:oasis:names:tc:xacml:3.0:core:schema:wd-17";
+    const string SubjectId = "urn:oasis:names:tc:xacml:1.0:subject:subject-id";
+    const string SubjectKind = "urn:sts:xacml:subject-kind";
+    public const int MaxDesignators = 50;
+
+    public static PullResult Pull(Credential credential, string baseUrl, string name, Held? held)
+    {
+        string policiesUrl = baseUrl + "/xacml/pep/policies?scope=bound-application&pep=" + Http.QuotePath(name);
+        string catalogueUrl = baseUrl + "/xacml/pep/authzen-catalogue";
+        Answer policiesAnswer = credential.Call(Audience.Pep, "GET", policiesUrl, "application/json", Etag(held?.PolicyToken), null);
+        List<PolicyDocument>? policyRows = null;
+        string? policyToken = null;
+        if (policiesAnswer.Status == 304 && held is not null)
+        {
+            policyRows = null;
+        }
+        else if (policiesAnswer.Status == 200)
+        {
+            JNode? json = policiesAnswer.Json();
+            if (json is not { IsObject: true })
+            {
+                throw new PepException("policy", "the policy pull is not JSON");
+            }
+            JNode? sync = json.Get("syncToken");
+            policyToken = sync is { IsText: true } ? sync.Text : Unquote(policiesAnswer.Etag);
+            policyRows = Rows(json);
+        }
+        else
+        {
+            throw Refusal("the policy pull", policiesAnswer);
+        }
+        Answer catalogueAnswer = credential.Call(Audience.Pep, "GET", catalogueUrl, "application/json", Etag(held?.CatalogueToken), null);
+        Catalogue? catalogue = null;
+        string? catalogueToken = null;
+        if (catalogueAnswer.Status == 304 && held is not null)
+        {
+            catalogue = null;
+        }
+        else if (catalogueAnswer.Status == 200)
+        {
+            JNode? json = catalogueAnswer.Json();
+            if (json is not { IsObject: true })
+            {
+                throw new PepException("policy", "the catalogue pull is not JSON");
+            }
+            JNode? sync = json.Get("syncToken");
+            catalogueToken = sync is { IsText: true } ? sync.Text : Unquote(catalogueAnswer.Etag);
+            try
+            {
+                catalogue = Catalogue.FromPull(json);
+            }
+            catch (Refusal refusal)
+            {
+                throw new PepException("policy", "the catalogue was refused: " + refusal.Code + " " + refusal.RefusalMessage);
+            }
+        }
+        else
+        {
+            throw Refusal("the catalogue pull", catalogueAnswer);
+        }
+        if (policyRows is null && catalogue is null)
+        {
+            return new PullResult(false, null);
+        }
+        Policies compiled;
+        string keptPolicyToken;
+        if (policyRows is not null)
+        {
+            try
+            {
+                compiled = Policies.Compile(policyRows);
+            }
+            catch (CompileException error)
+            {
+                throw new PepException("policy", "the pulled set does not compile: " + error.Message);
+            }
+            keptPolicyToken = policyToken ?? "";
+        }
+        else
+        {
+            compiled = held!.Policies;
+            keptPolicyToken = held.PolicyToken;
+        }
+        Catalogue keptCatalogue;
+        string keptCatalogueToken;
+        if (catalogue is not null)
+        {
+            keptCatalogue = catalogue;
+            keptCatalogueToken = catalogueToken ?? "";
+        }
+        else
+        {
+            keptCatalogue = held!.Catalogue;
+            keptCatalogueToken = held.CatalogueToken;
+        }
+        return new PullResult(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken, compiled.Designators(Names.AccessSubject)));
+    }
+
+    public static Made Decide(Credential credential, string baseUrl, Held held, JNode body, Trusted trusted,
+        string? subjectId, bool applicationSubject, DateTimeOffset now)
+    {
+        Mapped mapped;
+        try
+        {
+            mapped = Authzen.MapEvaluation(body, held.Catalogue, trusted);
+        }
+        catch (Refusal refusal)
+        {
+            return new Made(Decision.Deny("the evaluation was refused (" + refusal.Code + "): " + refusal.RefusalMessage), null);
+        }
+        PipAnswers pip = ResolveSubject(credential, baseUrl, held, mapped.Request, subjectId, applicationSubject);
+        EngineResponse response = held.Policies.Evaluate(mapped.Request, now, pip);
+        Outcome result = Authzen.DecideOutcome(response, mapped.SupportedObligations, held.Catalogue.ObligationsProfile);
+        Decision decision;
+        if (result.Fault)
+        {
+            decision = Decision.Unavailable(result.Why);
+        }
+        else if (result.Decision)
+        {
+            var obligations = new List<Obligation>();
+            foreach (Handed handed in result.Handed)
+            {
+                Obligation? obligation = Bodies.ObligationFrom(handed.Obligation);
+                if (obligation is not null)
+                {
+                    obligations.Add(obligation);
+                }
+            }
+            var advice = new List<Obligation>();
+            foreach (EngineObligation item in response.Advice)
+            {
+                advice.Add(AdviceOf(item));
+            }
+            decision = Decision.Permit(obligations, advice);
+        }
+        else
+        {
+            decision = Decision.Deny(result.Why);
+        }
+        return new Made(decision, result);
+    }
+
+    public static string PipQuery(string? subjectId, bool applicationSubject, List<Designator>? designators)
+    {
+        var output = new System.Text.StringBuilder();
+        output.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        output.Append("<PIPRequest xmlns=\"" + PipNs + "\">\n");
+        output.Append("  <Request xmlns=\"" + XacmlNs + "\" CombinedDecision=\"false\" ReturnPolicyIdList=\"false\">\n");
+        output.Append("    <Attributes Category=\"" + Names.AccessSubject + "\">\n");
+        output.Append("      <Attribute AttributeId=\"" + SubjectId + "\" IncludeInResult=\"true\">\n");
+        output.Append("        <AttributeValue DataType=\"" + Names.String + "\">" + Escape(subjectId) + "</AttributeValue>\n");
+        output.Append("      </Attribute>\n");
+        if (applicationSubject)
+        {
+            output.Append("      <Attribute AttributeId=\"" + SubjectKind + "\" IncludeInResult=\"false\">\n");
+            output.Append("        <AttributeValue DataType=\"" + Names.String + "\">application</AttributeValue>\n");
+            output.Append("      </Attribute>\n");
+        }
+        output.Append("    </Attributes>\n  </Request>\n");
+        if (designators is not null)
+        {
+            foreach (Designator designator in designators)
+            {
+                output.Append("  <AttributeDesignator xmlns=\"" + XacmlNs + "\" Category=\"" + Escape(designator.Category)
+                    + "\" AttributeId=\"" + Escape(designator.AttributeId) + "\" DataType=\""
+                    + Escape(designator.DataTypeUri) + "\" MustBePresent=\"false\"/>\n");
+            }
+        }
+        output.Append("</PIPRequest>\n");
+        return output.ToString();
+    }
+
+    public static PipAnswers ReadPipAnswer(string? text)
+    {
+        var output = new PipAnswers();
+        if (text is null || text.Contains("<!DOCTYPE", StringComparison.OrdinalIgnoreCase))
+        {
+            return output;
+        }
+        XElement root;
+        try
+        {
+            root = XElement.Parse(text, LoadOptions.PreserveWhitespace);
+        }
+        catch (System.Xml.XmlException)
+        {
+            return output;
+        }
+        if (root.Name.LocalName != "PIPResponse")
+        {
+            return output;
+        }
+        foreach (XElement attributes in Descendants(root, "Attributes"))
+        {
+            string category = (string?)attributes.Attribute("Category") ?? "";
+            foreach (XElement attribute in Children(attributes, "Attribute"))
+            {
+                string attributeId = (string?)attribute.Attribute("AttributeId") ?? "";
+                foreach (XElement value in Children(attribute, "AttributeValue"))
+                {
+                    XAttribute? type = value.Attribute("DataType");
+                    string dataType = type is null ? Names.String : type.Value;
+                    string lexical = string.Concat(value.DescendantNodes().OfType<XText>().Select(node => node.Value)).Trim();
+                    string key = Key(category, attributeId, dataType);
+                    if (!output.Answers.TryGetValue(key, out List<Engine.AttributeValue>? list))
+                    {
+                        list = new List<Engine.AttributeValue>();
+                        output.Answers[key] = list;
+                    }
+                    list.Add(new Engine.AttributeValue(dataType, lexical));
+                }
+            }
+        }
+        return output;
+    }
+
+    static PipAnswers ResolveSubject(Credential credential, string baseUrl, Held held, Request request, string? subjectId, bool applicationSubject)
+    {
+        var carried = new List<string>();
+        foreach (Category category in request.Categories)
+        {
+            if (category.CategoryUri != Names.AccessSubject)
+            {
+                continue;
+            }
+            foreach (Engine.Attribute attribute in category.Attributes)
+            {
+                carried.Add(category.CategoryUri + "\n" + attribute.AttributeId);
+            }
+        }
+        var wanted = new List<Designator>();
+        foreach (Designator designator in held.SubjectDesignators)
+        {
+            if (wanted.Count >= MaxDesignators)
+            {
+                break;
+            }
+            if (!carried.Contains(designator.Category + "\n" + designator.AttributeId))
+            {
+                wanted.Add(designator);
+            }
+        }
+        if (wanted.Count == 0 || string.IsNullOrEmpty(subjectId))
+        {
+            return new PipAnswers();
+        }
+        string query = PipQuery(subjectId, applicationSubject, wanted);
+        try
+        {
+            Answer answer = credential.Call(Audience.Pep, "POST", baseUrl + "/xacml/pip", "application/xml", new List<Field>(), Body.XmlBody(query));
+            if (answer.Status == 200)
+            {
+                return ReadPipAnswer(answer.Body);
+            }
+        }
+        catch (PepException)
+        {
+            return new PipAnswers();
+        }
+        return new PipAnswers();
+    }
+
+    static Obligation AdviceOf(EngineObligation advice)
+    {
+        JNode properties = JNode.Object();
+        foreach (Assignment assignment in advice.Assignments)
+        {
+            JNode? existing = properties.Get(assignment.AttributeId);
+            if (existing is null)
+            {
+                properties.Set(assignment.AttributeId, JNode.FromString(assignment.Value));
+            }
+            else if (existing.IsArray)
+            {
+                existing.Items.Add(JNode.FromString(assignment.Value));
+            }
+            else
+            {
+                JNode list = JNode.Array();
+                list.Items.Add(existing);
+                list.Items.Add(JNode.FromString(assignment.Value));
+                properties.Set(assignment.AttributeId, list);
+            }
+        }
+        string id = advice.Id ?? "";
+        return new Obligation(id, id, properties);
+    }
+
+    static List<PolicyDocument> Rows(JNode json)
+    {
+        JNode? listed = json.Get("policies");
+        if (listed is not { IsArray: true })
+        {
+            throw new PepException("policy", "the policy pull has no policies array");
+        }
+        var rows = new List<PolicyDocument>();
+        foreach (JNode row in listed.Items)
+        {
+            rows.Add(new PolicyDocument(
+                Text(row, "policyId"),
+                Text(row, "kind"),
+                Text(row, "version"),
+                row is { IsObject: true } && row.Get("isRoot") is { IsBool: true, Bool: true },
+                Text(row, "document")));
+        }
+        int roots = rows.Count(row => row.IsRoot);
+        if (roots != 1)
+        {
+            string note = Text(json, "rootNote");
+            throw new PepException("policy", ("the pulled set has no single root policy " + note).TrimEnd());
+        }
+        return rows;
+    }
+
+    static PepException Refusal(string what, Answer answer)
+    {
+        JNode? json = answer.Json();
+        string error = "";
+        string description = "";
+        if (json is { IsObject: true })
+        {
+            if (json.Get("error") is { IsText: true } err)
+            {
+                error = err.Text;
+            }
+            if (json.Get("error_description") is { IsText: true } desc)
+            {
+                description = desc.Text;
+            }
+        }
+        return new PepException("refused", (what + " answered " + answer.Status + " " + error + " " + description).TrimEnd());
+    }
+
+    static List<Field> Etag(string? token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return new List<Field>();
+        }
+        return new List<Field> { new("If-None-Match", "\"" + token + "\"") };
+    }
+
+    static string Unquote(string? etag)
+    {
+        if (etag is null)
+        {
+            return "";
+        }
+        string text = etag.Trim();
+        if (text.StartsWith("W/", StringComparison.Ordinal))
+        {
+            text = text[2..].Trim();
+        }
+        while (text.StartsWith('"'))
+        {
+            text = text[1..];
+        }
+        while (text.EndsWith('"'))
+        {
+            text = text[..^1];
+        }
+        return text;
+    }
+
+    static string Text(JNode node, string field)
+    {
+        if (!node.IsObject)
+        {
+            return "";
+        }
+        JNode? value = node.Get(field);
+        return value is { IsText: true } ? value.Text : "";
+    }
+
+    public static string Escape(string? text)
+    {
+        if (text is null)
+        {
+            return "";
+        }
+        return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+    }
+
+    static string Key(string category, string attributeId, string dataType) =>
+        category + "\n" + attributeId + "\n" + dataType;
+
+    static List<XElement> Children(XElement parent, string name)
+    {
+        var found = new List<XElement>();
+        foreach (XElement child in parent.Elements())
+        {
+            if (child.Name.LocalName == name)
+            {
+                found.Add(child);
+            }
+        }
+        return found;
+    }
+
+    static List<XElement> Descendants(XElement root, string name)
+    {
+        var found = new List<XElement>();
+        void Walk(XElement node)
+        {
+            foreach (XElement child in node.Elements())
+            {
+                if (child.Name.LocalName == name)
+                {
+                    found.Add(child);
+                }
+                Walk(child);
+            }
+        }
+        Walk(root);
+        return found;
+    }
+}
+
+public sealed class Held
+{
+    public Policies Policies { get; }
+    public Catalogue Catalogue { get; }
+    public string PolicyToken { get; }
+    public string CatalogueToken { get; }
+    public List<Designator> SubjectDesignators { get; }
+
+    public Held(Policies policies, Catalogue catalogue, string policyToken, string catalogueToken, List<Designator> subjectDesignators)
+    {
+        Policies = policies;
+        Catalogue = catalogue;
+        PolicyToken = policyToken;
+        CatalogueToken = catalogueToken;
+        SubjectDesignators = subjectDesignators;
+    }
+}
+
+public sealed class PullResult
+{
+    public bool Changed { get; }
+    public Held? Held { get; }
+
+    public PullResult(bool changed, Held? held)
+    {
+        Changed = changed;
+        Held = held;
+    }
+}
+
+public sealed class Made
+{
+    public Decision Decision { get; }
+    public Outcome? Result { get; }
+
+    public Made(Decision decision, Outcome? result)
+    {
+        Decision = decision;
+        Result = result;
+    }
+}
+
+public sealed class PipAnswers : Resolver
+{
+    public Dictionary<string, List<Engine.AttributeValue>> Answers { get; } = new(StringComparer.Ordinal);
+
+    public override List<Engine.AttributeValue>? Resolve(Designator designator)
+    {
+        string key = designator.Category + "\n" + designator.AttributeId + "\n" + designator.DataTypeUri;
+        if (!Answers.TryGetValue(key, out List<Engine.AttributeValue>? found))
+        {
+            return null;
+        }
+        return new List<Engine.AttributeValue>(found);
+    }
+}

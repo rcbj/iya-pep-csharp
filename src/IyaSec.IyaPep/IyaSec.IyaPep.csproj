@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>IyaSec.IyaPep</RootNamespace>
+    <AssemblyName>IyaSec.IyaPep</AssemblyName>
+    <PackageId>IyaSec.IyaPep</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Iya CyberSecurity Solutions, LLC</Authors>
+    <Description>The iya-sts remote Policy Enforcement Point, embedded in a .NET application.</Description>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="IyaSec.IyaPep.Tests" />
+  </ItemGroup>
+
+</Project>
