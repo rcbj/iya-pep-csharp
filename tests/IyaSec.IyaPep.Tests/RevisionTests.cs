@@ -7,7 +7,9 @@ namespace IyaSec.IyaPep.Tests;
 /// Policy revisions (iya-sts #2352): a local PEP never installs a set older
 /// than the one it holds, keeps the highest revision of each document, learns
 /// a higher revision from a 304, reports it on the heartbeat, and keeps
-/// working by sync token alone against a service that sends none.
+/// working by sync token alone against a service that sends none. When the
+/// service's revision really goes down (a restore, a memory store restarted),
+/// three agreeing answers in a row are taken as the new floor.
 /// </summary>
 public class RevisionTests
 {
@@ -138,6 +140,155 @@ public class RevisionTests
             pep.PullNow();
             Assert.Equal("p5", pep.Status().SyncToken);
             Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+        }
+        finally
+        {
+            pep.Close();
+        }
+    }
+
+    /// <summary>
+    /// A restore from backup (or a memory store restarted) takes the service's
+    /// revision DOWN with its policies. One such answer is refused, as a node a
+    /// moment behind would be; after three in a row that agree on the revision
+    /// and the token, the PEP takes the service's set and revision.
+    /// </summary>
+    [Fact]
+    public void A_restored_lower_revision_is_adopted_after_three_agreeing_answers()
+    {
+        using Stub stub = Support.LocalStub();
+        Pep pep = Pep.Create(Support.LocalConfig(stub, "rev-restore"));
+        try
+        {
+            Reply(stub, Set("p9", 9, true, 9));
+            pep.PullNow();
+            for (int answer = 1; answer < 3; answer++)
+            {
+                Reply(stub, Set("r3", 3, false, 3));
+                pep.PullNow();
+                Assert.Equal("p9", pep.Status().SyncToken);
+                Assert.Equal<long?>(9, pep.Status().PolicyRevision);
+                Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit, "answer " + answer);
+            }
+            Reply(stub, Set("r3", 3, false, 3));
+            pep.PullNow();
+            Status status = pep.Status();
+            Assert.Equal("r3", status.SyncToken);
+            Assert.Equal<long?>(3, status.PolicyRevision);
+            Assert.False(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit, "the restored set is not enforced");
+            Assert.Equal(2, status.PolicySetsRefused);
+            Assert.Equal(0, status.PullFailures);
+            Assert.Equal("", status.LastError);
+            // The document revisions were replaced, not max()-merged: the
+            // service's next change, at 4, installs at once.
+            Reply(stub, Set("r4", 4, true, 4));
+            pep.PullNow();
+            Assert.Equal("r4", pep.Status().SyncToken);
+            Assert.Equal<long?>(4, pep.Status().PolicyRevision);
+            Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+            Assert.Equal(2, pep.Status().PolicySetsRefused);
+        }
+        finally
+        {
+            pep.Close();
+        }
+    }
+
+    /// <summary>The same, when only the documents carry revisions.</summary>
+    [Fact]
+    public void A_restored_document_revision_is_adopted_after_three_agreeing_answers()
+    {
+        using Stub stub = Support.LocalStub();
+        Pep pep = Pep.Create(Support.LocalConfig(stub, "rev-restore-doc"));
+        try
+        {
+            Reply(stub, Set("p9", null, true, 9));
+            pep.PullNow();
+            for (int answer = 1; answer <= 3; answer++)
+            {
+                Assert.Equal("p9", pep.Status().SyncToken);
+                Reply(stub, Set("r3", null, false, 3));
+                pep.PullNow();
+            }
+            Assert.Equal("r3", pep.Status().SyncToken);
+            Assert.False(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+            Assert.Equal(2, pep.Status().PolicySetsRefused);
+        }
+        finally
+        {
+            pep.Close();
+        }
+    }
+
+    /// <summary>
+    /// The race guard holds: a stale answer between newer ones, or stale
+    /// answers that do not agree with each other, never add up to three.
+    /// </summary>
+    [Fact]
+    public void Stale_answers_that_do_not_agree_in_a_row_are_still_refused()
+    {
+        using Stub stub = Support.LocalStub();
+        Pep pep = Pep.Create(Support.LocalConfig(stub, "rev-stale"));
+        try
+        {
+            Reply(stub, Set("p9", 9, true, 9));
+            pep.PullNow();
+            for (int round = 0; round < 3; round++)
+            {
+                Reply(stub, Set("p8", 8, false, 8));
+                pep.PullNow();
+                Reply(stub, new PolicyReply(304, "p9", 9));
+                pep.PullNow();
+            }
+            Reply(stub, Set("p8", 8, false, 8));
+            pep.PullNow();
+            Reply(stub, Set("p8-other", 8, false, 8));
+            pep.PullNow();
+            Reply(stub, Set("p8", 8, false, 8));
+            pep.PullNow();
+            Reply(stub, Set("p7", 7, false, 7));
+            pep.PullNow();
+            Status status = pep.Status();
+            Assert.Equal("p9", status.SyncToken);
+            Assert.Equal<long?>(9, status.PolicyRevision);
+            Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+            Assert.Equal(7, status.PolicySetsRefused);
+        }
+        finally
+        {
+            pep.Close();
+        }
+    }
+
+    /// <summary>A restore that changed no policy: the 304's lower revision is taken after three, and not before.</summary>
+    [Fact]
+    public void A_304_with_a_lower_policy_revision_lowers_it_only_after_three_agreeing_answers()
+    {
+        using Stub stub = Support.LocalStub();
+        Pep pep = Pep.Create(Support.LocalConfig(stub, "rev-304-restore"));
+        try
+        {
+            Reply(stub, Set("p9", 9, true, 9));
+            pep.PullNow();
+            for (int answer = 1; answer < 3; answer++)
+            {
+                Reply(stub, new PolicyReply(304, "p9", 4));
+                pep.PullNow();
+                Assert.Equal<long?>(9, pep.Status().PolicyRevision);
+            }
+            Reply(stub, new PolicyReply(304, "p9", 4));
+            pep.PullNow();
+            Assert.Equal<long?>(4, pep.Status().PolicyRevision);
+            Assert.Equal("p9", pep.Status().SyncToken);
+            Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+            // The service's next change is newer than the new floor, and the
+            // document held above it does not refuse it.
+            Reply(stub, Set("p5", 5, false, 5));
+            pep.PullNow();
+            Assert.Equal("p5", pep.Status().SyncToken);
+            Assert.Equal<long?>(5, pep.Status().PolicyRevision);
+            Assert.False(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
+            Assert.Equal(0, pep.Status().PolicySetsRefused);
         }
         finally
         {

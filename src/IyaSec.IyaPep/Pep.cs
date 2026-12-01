@@ -729,6 +729,9 @@ public sealed class Pep
                 // this install are one step: the set is installed only over
                 // the very set it was compared with. _pullLock makes that
                 // always so; the check keeps it so if anything else installs.
+                // The count of agreeing answers that went back is part of
+                // what is held, so it is counted, and a lower floor adopted,
+                // in this same step.
                 lock (_heldLock)
                 {
                     if (!ReferenceEquals(_held, current))
@@ -737,6 +740,19 @@ public sealed class Pep
                     }
                     _held = fresh.Held;
                 }
+            }
+            // Once per state change, not on every poll: when answers start
+            // going back to a given revision and token, and when a lower floor
+            // is adopted. System.Diagnostics.Trace adds no dependency; a host
+            // routes it with a TraceListener.
+            if (fresh.RegressionStarted is not null)
+            {
+                System.Diagnostics.Trace.TraceWarning("iya-pep " + _config.Name + ": " + fresh.RegressionStarted
+                    + "; kept until " + Local.RegressionAgreements + " answers in a row agree");
+            }
+            if (fresh.Adopted is not null)
+            {
+                System.Diagnostics.Trace.TraceWarning("iya-pep " + _config.Name + ": " + fresh.Adopted);
             }
             return fresh.Changed ? Pulled.Changed : Pulled.Unchanged;
         }
