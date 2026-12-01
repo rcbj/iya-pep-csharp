@@ -15,16 +15,39 @@ public static class Local
     const string SubjectKind = "urn:sts:xacml:subject-kind";
     public const int MaxDesignators = 50;
 
+    /// <summary>
+    /// Pulls the policies and the catalogue, and compiles. <paramref name="held"/>
+    /// is what is held now, whose tokens are sent and whose parts are kept on 304.
+    /// Revisions (iya-sts #2352): a set whose top-level <c>revision</c> is lower
+    /// than the one held, or that would take any document back to a lower
+    /// revision, is not installed; the held set is kept and the catalogue is
+    /// still taken. An equal revision under another sync token IS installed: the
+    /// service moves the token without a new revision for a change that decides
+    /// nothing (a description, an orphan mark), and refusing it would leave the
+    /// PEP on a token that is never current. A <c>Policy-Revision</c> on a 304
+    /// raises the held revision and never lowers it. A service that sends no
+    /// revision is followed by its sync token alone, as before.
+    /// </summary>
     public static PullResult Pull(Credential credential, string baseUrl, string name, Held? held)
     {
         string policiesUrl = baseUrl + "/xacml/pep/policies?scope=bound-application&pep=" + Http.QuotePath(name);
         string catalogueUrl = baseUrl + "/xacml/pep/authzen-catalogue";
         Answer policiesAnswer = credential.Call(Audience.Pep, "GET", policiesUrl, "application/json", Etag(held?.PolicyToken), null);
+        long? heldRevision = held?.Revision;
         List<PolicyDocument>? policyRows = null;
         string? policyToken = null;
-        if (policiesAnswer.Status == 304 && held is not null)
+        long? setRevision = null;
+        var rowRevisions = new Dictionary<string, long>(StringComparer.Ordinal);
+        string? refused = null;
+        if (policiesAnswer.Status == 503 && ErrorOf(policiesAnswer) == "temporarily_unavailable")
         {
-            policyRows = null;
+            // A change is still being numbered on another node. Not a failure:
+            // keep what is held and ask again soon.
+            return new PullResult(false, null, true, RetryAfterMs(policiesAnswer.RetryAfter), null);
+        }
+        else if (policiesAnswer.Status == 304 && held is not null)
+        {
+            setRevision = RevisionOf(policiesAnswer.PolicyRevision);
         }
         else if (policiesAnswer.Status == 200)
         {
@@ -36,6 +59,39 @@ public static class Local
             JNode? sync = json.Get("syncToken");
             policyToken = sync is { IsText: true } ? sync.Text : Unquote(policiesAnswer.Etag);
             policyRows = Rows(json);
+            setRevision = RevisionOf(json.Get("revision")) ?? RevisionOf(policiesAnswer.PolicyRevision);
+            foreach (JNode row in json.Get("policies")!.Items)
+            {
+                long? revision = row is { IsObject: true } ? RevisionOf(row.Get("revision")) : null;
+                if (revision is not null)
+                {
+                    rowRevisions[DocumentKey(row)] = revision.Value;
+                }
+            }
+            if (held is not null)
+            {
+                if (heldRevision is not null && setRevision is not null && setRevision < heldRevision)
+                {
+                    refused = "the pulled set is at revision " + setRevision + ", older than revision " + heldRevision + " held";
+                }
+                else
+                {
+                    foreach (KeyValuePair<string, long> row in rowRevisions)
+                    {
+                        if (held.DocumentRevisions.TryGetValue(row.Key, out long kept) && row.Value < kept)
+                        {
+                            refused = "the pulled set has policy " + row.Key + " at revision " + row.Value
+                                + ", older than revision " + kept + " held";
+                            break;
+                        }
+                    }
+                }
+                if (refused is not null)
+                {
+                    policyRows = null;
+                    setRevision = null;
+                }
+            }
         }
         else
         {
@@ -70,12 +126,26 @@ public static class Local
         {
             throw Refusal("the catalogue pull", catalogueAnswer);
         }
+        // The held revision only ever rises: the higher of what is held and
+        // what this answer carried (a 304's header, or an installed set's).
+        long? keptRevision = heldRevision;
+        if (setRevision is not null && (keptRevision is null || setRevision > keptRevision))
+        {
+            keptRevision = setRevision;
+        }
+        bool revisionRaised = keptRevision is not null && keptRevision != heldRevision;
         if (policyRows is null && catalogue is null)
         {
-            return new PullResult(false, null);
+            if (revisionRaised)
+            {
+                return new PullResult(false, new Held(held!.Policies, held.Catalogue, held.PolicyToken, held.CatalogueToken,
+                    held.SubjectDesignators, keptRevision, held.DocumentRevisions), false, null, refused);
+            }
+            return new PullResult(false, null, false, null, refused);
         }
         Policies compiled;
         string keptPolicyToken;
+        IReadOnlyDictionary<string, long> keptDocuments;
         if (policyRows is not null)
         {
             try
@@ -87,11 +157,13 @@ public static class Local
                 throw new PepException("policy", "the pulled set does not compile: " + error.Message);
             }
             keptPolicyToken = policyToken ?? "";
+            keptDocuments = rowRevisions;
         }
         else
         {
             compiled = held!.Policies;
             keptPolicyToken = held.PolicyToken;
+            keptDocuments = held.DocumentRevisions;
         }
         Catalogue keptCatalogue;
         string keptCatalogueToken;
@@ -105,7 +177,8 @@ public static class Local
             keptCatalogue = held!.Catalogue;
             keptCatalogueToken = held.CatalogueToken;
         }
-        return new PullResult(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken, compiled.Designators(Names.AccessSubject)));
+        return new PullResult(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken,
+            compiled.Designators(Names.AccessSubject), keptRevision, keptDocuments), false, null, refused);
     }
 
     public static Made Decide(Credential credential, string baseUrl, Held held, JNode body, Trusted trusted,
@@ -325,6 +398,61 @@ public static class Local
         return rows;
     }
 
+    static string ErrorOf(Answer answer)
+    {
+        JNode? json = answer.Json();
+        return json is { IsObject: true } && json.Get("error") is { IsText: true } error ? error.Text : "";
+    }
+
+    /// <summary>A revision: a non-negative JSON integer, or null when there is none to read.</summary>
+    static long? RevisionOf(JNode? value)
+    {
+        if (value is not { IsIntegral: true } || value.Int < 0 || value.Int > long.MaxValue)
+        {
+            return null;
+        }
+        return (long)value.Int;
+    }
+
+    /// <summary>A <c>Policy-Revision</c> header: decimal digits only, or null.</summary>
+    static long? RevisionOf(string? header)
+    {
+        string text = (header ?? "").Trim();
+        if (text.Length == 0 || text.Length > 18 || !text.All(c => c >= '0' && c <= '9'))
+        {
+            return null;
+        }
+        return long.Parse(text, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary><c>Retry-After</c> in milliseconds: delay-seconds or an HTTP-date; null when it is neither.</summary>
+    static long? RetryAfterMs(string? header)
+    {
+        string text = (header ?? "").Trim();
+        if (text.Length == 0)
+        {
+            return null;
+        }
+        long? seconds = RevisionOf(text);
+        if (seconds is not null)
+        {
+            return seconds.Value > long.MaxValue / 1000 ? long.MaxValue : seconds.Value * 1000;
+        }
+        if (DateTimeOffset.TryParseExact(text, "r", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal, out DateTimeOffset at))
+        {
+            return Math.Max(0, (long)(at - DateTimeOffset.UtcNow).TotalMilliseconds);
+        }
+        return null;
+    }
+
+    /// <summary>A policy row's repository name, which its revision belongs to; its policyId if it has none.</summary>
+    static string DocumentKey(JNode row)
+    {
+        string name = Text(row, "name");
+        return name.Length == 0 ? Text(row, "policyId") : name;
+    }
+
     static PepException Refusal(string what, Answer answer)
     {
         JNode? json = answer.Json();
@@ -436,26 +564,63 @@ public sealed class Held
     public string PolicyToken { get; }
     public string CatalogueToken { get; }
     public List<Designator> SubjectDesignators { get; }
+    /// <summary>
+    /// The highest repository revision installed or told on a 304, or null
+    /// while the service has sent none (an older service).
+    /// </summary>
+    public long? Revision { get; }
+    /// <summary>The revision of each document held, by its repository name; a document the service sent none for is absent.</summary>
+    public IReadOnlyDictionary<string, long> DocumentRevisions { get; }
 
     public Held(Policies policies, Catalogue catalogue, string policyToken, string catalogueToken, List<Designator> subjectDesignators)
+        : this(policies, catalogue, policyToken, catalogueToken, subjectDesignators, null, new Dictionary<string, long>())
+    {
+    }
+
+    public Held(Policies policies, Catalogue catalogue, string policyToken, string catalogueToken, List<Designator> subjectDesignators,
+        long? revision, IReadOnlyDictionary<string, long> documentRevisions)
     {
         Policies = policies;
         Catalogue = catalogue;
         PolicyToken = policyToken;
         CatalogueToken = catalogueToken;
         SubjectDesignators = subjectDesignators;
+        Revision = revision;
+        DocumentRevisions = new Dictionary<string, long>(documentRevisions, StringComparer.Ordinal);
     }
 }
 
+/// <summary>
+/// What one pull did. <see cref="Held"/> is null when nothing held changes:
+/// both answers 304 with no higher revision, a set refused as older with an
+/// unchanged catalogue, or a deferral.
+/// </summary>
 public sealed class PullResult
 {
     public bool Changed { get; }
     public Held? Held { get; }
+    /// <summary>
+    /// The service answered 503 <c>temporarily_unavailable</c>: a revision is
+    /// still being assigned. Nothing was installed, and this is not a failure.
+    /// </summary>
+    public bool Deferred { get; }
+    /// <summary>With <see cref="Deferred"/>: the <c>Retry-After</c> in milliseconds, or null when there was none to read.</summary>
+    public long? RetryAfterMs { get; }
+    /// <summary>Why the pulled policy set was not installed (older than the one held), or null.</summary>
+    public string? Refused { get; }
 
     public PullResult(bool changed, Held? held)
+        : this(changed, held, false, null, null)
+    {
+    }
+
+    public PullResult(bool changed, Held? held, bool deferred, long? retryAfterMs, string? refused)
     {
         Changed = changed;
         Held = held;
+        Deferred = deferred;
+        RetryAfterMs = retryAfterMs;
+        Refused = refused;
     }
 }
 
