@@ -15,7 +15,8 @@ Only a Permit is HTTP 200. Deny, Unavailable, a missing policy, an unreachable P
 
 iya-sts gives every change to a realm's policy repository a revision: a whole number it assigns, one higher than any before it ([iya-sts #2352](https://github.com/rcbj/iya-sts/issues/2352)). `GET /xacml/pep/policies` carries the repository's revision at the top and each policy's on its row, and the `Policy-Revision` header carries the top-level one on the 200 and on the 304.
 
-- **An older set is never installed.** A set whose revision is lower than the one held, or equal to it under another sync token, or that would take any policy back to a lower revision than the copy held, is discarded and the held set kept. It is not an error: `Status().PolicySetsRefused` counts it, and the equal-revision case is reported once in `LastError` until a newer set is installed. The catalogue in the same pull is still taken.
+- **An older set is never installed.** A set whose revision is lower than the one held, or that would take any policy back to a lower revision than the copy held, is discarded and the held set kept. It is not an error: `Status().PolicySetsRefused` counts it. The catalogue in the same pull is still taken.
+- **An equal revision under a new sync token is installed**, and the new token adopted: the service moves the token without a new revision for a change that decides nothing (a description, an orphan mark).
 - **A 304 raises the held revision** when its `Policy-Revision` is higher, and never lowers it.
 - **The heartbeat reports it** as `policyRevision`, so the service counts the PEP current only while it holds both the current sync token and the current revision.
 - **`503 temporarily_unavailable`** (a change still being numbered on another node) keeps the held set and pulls again after `Retry-After`, at least a second and never later than the next poll. `Status().PullsDeferred` counts it; it is not a pull failure.

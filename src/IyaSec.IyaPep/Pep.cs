@@ -719,13 +719,9 @@ public sealed class Pep
             }
             if (fresh.Refused is not null)
             {
+                // Not an error: an older answer (another node a moment
+                // behind) is discarded and the held set kept.
                 _counters.Inc("policy_sets_refused");
-                if (fresh.SameRevisionOtherToken)
-                {
-                    // Kept until a set is installed, so it is reported once
-                    // however many polls bring the same answer.
-                    Note("revision", fresh.Refused + "; the held set is kept");
-                }
             }
             if (fresh.Held is not null)
             {
@@ -740,10 +736,6 @@ public sealed class Pep
                         return Pulled.Unchanged;
                     }
                     _held = fresh.Held;
-                }
-                if (fresh.Changed && fresh.Refused is null)
-                {
-                    Note("revision", "");
                 }
             }
             return fresh.Changed ? Pulled.Changed : Pulled.Unchanged;

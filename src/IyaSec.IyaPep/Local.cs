@@ -19,9 +19,12 @@ public static class Local
     /// Pulls the policies and the catalogue, and compiles. <paramref name="held"/>
     /// is what is held now, whose tokens are sent and whose parts are kept on 304.
     /// Revisions (iya-sts #2352): a set whose top-level <c>revision</c> is lower
-    /// than the one held, or equal to it under another sync token, or that would
-    /// take any document back to a lower revision, is not installed; the held set
-    /// is kept and the catalogue is still taken. A <c>Policy-Revision</c> on a 304
+    /// than the one held, or that would take any document back to a lower
+    /// revision, is not installed; the held set is kept and the catalogue is
+    /// still taken. An equal revision under another sync token IS installed: the
+    /// service moves the token without a new revision for a change that decides
+    /// nothing (a description, an orphan mark), and refusing it would leave the
+    /// PEP on a token that is never current. A <c>Policy-Revision</c> on a 304
     /// raises the held revision and never lowers it. A service that sends no
     /// revision is followed by its sync token alone, as before.
     /// </summary>
@@ -36,12 +39,11 @@ public static class Local
         long? setRevision = null;
         var rowRevisions = new Dictionary<string, long>(StringComparer.Ordinal);
         string? refused = null;
-        bool sameRevisionOtherToken = false;
         if (policiesAnswer.Status == 503 && ErrorOf(policiesAnswer) == "temporarily_unavailable")
         {
             // A change is still being numbered on another node. Not a failure:
             // keep what is held and ask again soon.
-            return new PullResult(false, null, true, RetryAfterMs(policiesAnswer.RetryAfter), null, false);
+            return new PullResult(false, null, true, RetryAfterMs(policiesAnswer.RetryAfter), null);
         }
         else if (policiesAnswer.Status == 304 && held is not null)
         {
@@ -71,12 +73,6 @@ public static class Local
                 if (heldRevision is not null && setRevision is not null && setRevision < heldRevision)
                 {
                     refused = "the pulled set is at revision " + setRevision + ", older than revision " + heldRevision + " held";
-                }
-                else if (heldRevision is not null && setRevision is not null && setRevision == heldRevision
-                    && policyToken != held.PolicyToken)
-                {
-                    refused = "the pulled set is at revision " + setRevision + ", the revision held, under another sync token";
-                    sameRevisionOtherToken = true;
                 }
                 else
                 {
@@ -143,9 +139,9 @@ public static class Local
             if (revisionRaised)
             {
                 return new PullResult(false, new Held(held!.Policies, held.Catalogue, held.PolicyToken, held.CatalogueToken,
-                    held.SubjectDesignators, keptRevision, held.DocumentRevisions), false, null, refused, sameRevisionOtherToken);
+                    held.SubjectDesignators, keptRevision, held.DocumentRevisions), false, null, refused);
             }
-            return new PullResult(false, null, false, null, refused, sameRevisionOtherToken);
+            return new PullResult(false, null, false, null, refused);
         }
         Policies compiled;
         string keptPolicyToken;
@@ -182,7 +178,7 @@ public static class Local
             keptCatalogueToken = held.CatalogueToken;
         }
         return new PullResult(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken,
-            compiled.Designators(Names.AccessSubject), keptRevision, keptDocuments), false, null, refused, sameRevisionOtherToken);
+            compiled.Designators(Names.AccessSubject), keptRevision, keptDocuments), false, null, refused);
     }
 
     public static Made Decide(Credential credential, string baseUrl, Held held, JNode body, Trusted trusted,
@@ -612,22 +608,19 @@ public sealed class PullResult
     public long? RetryAfterMs { get; }
     /// <summary>Why the pulled policy set was not installed (older than the one held), or null.</summary>
     public string? Refused { get; }
-    /// <summary>Whether the refusal was a set at the revision held under another sync token.</summary>
-    public bool SameRevisionOtherToken { get; }
 
     public PullResult(bool changed, Held? held)
-        : this(changed, held, false, null, null, false)
+        : this(changed, held, false, null, null)
     {
     }
 
-    public PullResult(bool changed, Held? held, bool deferred, long? retryAfterMs, string? refused, bool sameRevisionOtherToken)
+    public PullResult(bool changed, Held? held, bool deferred, long? retryAfterMs, string? refused)
     {
         Changed = changed;
         Held = held;
         Deferred = deferred;
         RetryAfterMs = retryAfterMs;
         Refused = refused;
-        SameRevisionOtherToken = sameRevisionOtherToken;
     }
 }
 

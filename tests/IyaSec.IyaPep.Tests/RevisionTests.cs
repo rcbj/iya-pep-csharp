@@ -58,7 +58,7 @@ public class RevisionTests
     }
 
     [Fact]
-    public void The_same_revision_under_another_token_is_refused_and_reported_once()
+    public void The_same_revision_under_a_new_token_is_installed_and_the_token_adopted()
     {
         using Stub stub = Support.LocalStub();
         Pep pep = Pep.Create(Support.LocalConfig(stub, "rev-same"));
@@ -66,23 +66,26 @@ public class RevisionTests
         {
             Reply(stub, Set("p5", 5, true, 5));
             pep.PullNow();
-            Reply(stub, Set("p5-other", 5, false, 5));
-            Reply(stub, Set("p5-other", 5, false, 5));
-            pep.PullNow();
+            // The service moves the token without a new revision for a change
+            // that decides nothing (a description, an orphan mark).
+            Reply(stub, Set("p5-described", 5, true, 5));
             pep.PullNow();
             Status status = pep.Status();
-            Assert.Equal("p5", status.SyncToken);
+            Assert.Equal("p5-described", status.SyncToken);
             Assert.Equal<long?>(5, status.PolicyRevision);
-            Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
-            Assert.Equal(2, status.PolicySetsRefused);
-            Assert.Contains("revision 5", status.LastError);
-            Assert.Equal(status.LastError.IndexOf("another sync token", StringComparison.Ordinal),
-                status.LastError.LastIndexOf("another sync token", StringComparison.Ordinal));
-            // A newer set is installed, and the report goes with the refusal.
-            Reply(stub, Set("p6", 6, false, 6));
+            Assert.Equal(0, status.PolicySetsRefused);
+            Assert.Equal("", status.LastError);
+            // The next poll sends the adopted token and is answered 304.
+            lock (stub.Script.Gate)
+            {
+                stub.Script.PolicyToken = "p5-described";
+                stub.Script.PolicyRevision = 5;
+            }
             pep.PullNow();
-            Assert.Equal("p6", pep.Status().SyncToken);
-            Assert.Equal("", pep.Status().LastError);
+            List<Seen> pulls = stub.Seen("/xacml/pep/policies");
+            Assert.Equal("\"p5-described\"", pulls[^1].Header("If-None-Match"));
+            Assert.Equal("p5-described", pep.Status().SyncToken);
+            Assert.True(pep.Decide(Support.Alice(null), Support.On("read")).IsPermit);
         }
         finally
         {
