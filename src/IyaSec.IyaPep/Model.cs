@@ -200,6 +200,12 @@ public sealed class Status
     public bool HoldsPolicy { get; set; }
     public int PolicyCount { get; set; }
     public string SyncToken { get; set; } = "";
+    /// <summary>
+    /// <c>local</c>: the highest policy revision held (iya-sts #2352), the
+    /// revision of the last set installed or told on a 304. Null while none is
+    /// held or the service sends no revisions.
+    /// </summary>
+    public long? PolicyRevision { get; set; }
     public long Decisions { get; set; }
     public long Allowed { get; set; }
     public long Refused { get; set; }
@@ -223,6 +229,19 @@ public sealed class Status
     public long Pulls { get; set; }
     public long PullsChanged { get; set; }
     public long PullFailures { get; set; }
+    /// <summary>
+    /// <c>local</c>: pulls the service deferred with 503
+    /// <c>temporarily_unavailable</c> while it numbered a change. Not
+    /// failures: the held set is kept and the pull is retried after
+    /// <c>Retry-After</c>, never later than the next poll.
+    /// </summary>
+    public long PullsDeferred { get; set; }
+    /// <summary>
+    /// <c>local</c>: pulled policy sets not installed because they were older
+    /// than the one held (a lower revision, the same revision under another
+    /// sync token, or a document at a lower revision).
+    /// </summary>
+    public long PolicySetsRefused { get; set; }
     public long Heartbeats { get; set; }
     public long HeartbeatFailures { get; set; }
     public long Registrations { get; set; }

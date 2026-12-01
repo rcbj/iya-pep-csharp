@@ -234,6 +234,14 @@ public sealed class Http
         {
             answer.Etag = string.Join(", ", etags);
         }
+        if (response.Headers.TryGetValues("Policy-Revision", out IEnumerable<string>? revisions))
+        {
+            answer.PolicyRevision = revisions.FirstOrDefault() ?? "";
+        }
+        if (response.Headers.TryGetValues("Retry-After", out IEnumerable<string>? retries))
+        {
+            answer.RetryAfter = retries.FirstOrDefault() ?? "";
+        }
         if (response.Headers.WwwAuthenticate is not null && response.Headers.WwwAuthenticate.Count > 0)
         {
             answer.WwwAuthenticate = string.Join(", ", response.Headers.WwwAuthenticate);
@@ -399,6 +407,10 @@ public sealed class Answer
     public string DpopNonce { get; set; } = "";
     public string WwwAuthenticate { get; set; } = "";
     public string Etag { get; set; } = "";
+    /// <summary><c>Policy-Revision</c>, or empty.</summary>
+    public string PolicyRevision { get; set; } = "";
+    /// <summary><c>Retry-After</c>, or empty.</summary>
+    public string RetryAfter { get; set; } = "";
 
     public JNode? Json() => JNode.Parse(Body);
 }

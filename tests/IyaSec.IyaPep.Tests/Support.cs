@@ -281,6 +281,29 @@ public sealed class Scripted
     }
 }
 
+/// <summary>
+/// One scripted policy answer. A 200 carries the token, the revision (when not
+/// null) and the policies; a 304 the Policy-Revision header (when not null);
+/// anything else an OAuth error body. The headers are added as they are.
+/// </summary>
+public sealed class PolicyReply
+{
+    public int Status { get; }
+    public string Token { get; }
+    public long? Revision { get; }
+    public List<JNode> Policies { get; }
+    public List<(string Name, string Value)> Headers { get; }
+
+    public PolicyReply(int status, string token, long? revision, List<JNode>? policies = null, List<(string, string)>? headers = null)
+    {
+        Status = status;
+        Token = token;
+        Revision = revision;
+        Policies = policies ?? new List<JNode>();
+        Headers = headers ?? new List<(string, string)>();
+    }
+}
+
 public sealed class Script
 {
     public readonly object Gate = new();
@@ -293,6 +316,13 @@ public sealed class Script
     public bool HeartbeatCurrent = true;
     public List<JNode> Policies { get; } = new();
     public string PolicyToken = "p1";
+    // The repository revision the policy pull carries, in the body and the
+    // Policy-Revision header (200 and 304). Null is a service from before
+    // revisions, which sends neither.
+    public long? PolicyRevision;
+    // Answers for GET /xacml/pep/policies, taken in order before the fields
+    // above are used.
+    public Queue<PolicyReply> PolicyReplies { get; } = new();
     public List<JNode> CatalogueRows { get; } = new();
     public string CatalogueToken = "c1";
     public bool ObligationsProfile;
@@ -377,25 +407,16 @@ public sealed class Script
         }
         if (request.Method == "GET" && path == "/xacml/pep/policies")
         {
+            if (PolicyReplies.Count > 0)
+            {
+                return PolicyAnswer(PolicyReplies.Dequeue());
+            }
             string etag = "\"" + PolicyToken + "\"";
             if (etag == request.Header("If-None-Match"))
             {
-                return (304, "", new List<(string, string)> { ("ETag", etag) });
+                return PolicyAnswer(new PolicyReply(304, PolicyToken, PolicyRevision));
             }
-            JNode body = JNode.Object();
-            body.Set("syncToken", JNode.FromString(PolicyToken));
-            body.Set("root", JNode.FromString("root"));
-            JNode policies = JNode.Array();
-            foreach (JNode policy in Policies)
-            {
-                policies.Items.Add(policy.Copy());
-            }
-            body.Set("policies", policies);
-            body.Set("withheld", JNode.Array());
-            body.Set("note", JNode.FromString(""));
-            (int status, string text, List<(string, string)> headers) = Json(200, body);
-            headers.Add(("ETag", etag));
-            return (status, text, headers);
+            return PolicyAnswer(new PolicyReply(200, PolicyToken, PolicyRevision, Policies));
         }
         if (request.Method == "GET" && path == "/xacml/pep/authzen-catalogue")
         {
@@ -479,6 +500,46 @@ public sealed class Script
             return Json(200, body);
         }
         return Json(404, Error("not_found", null));
+    }
+
+    static (int, string, List<(string, string)>) PolicyAnswer(PolicyReply scripted)
+    {
+        string etag = "\"" + scripted.Token + "\"";
+        (int, string, List<(string, string)>) reply;
+        if (scripted.Status == 304)
+        {
+            reply = (304, "", new List<(string, string)> { ("ETag", etag) });
+        }
+        else if (scripted.Status == 200)
+        {
+            JNode body = JNode.Object();
+            body.Set("syncToken", JNode.FromString(scripted.Token));
+            if (scripted.Revision is long revision)
+            {
+                body.Set("revision", JNode.FromInt(revision));
+            }
+            body.Set("root", JNode.FromString("root"));
+            JNode policies = JNode.Array();
+            foreach (JNode policy in scripted.Policies)
+            {
+                policies.Items.Add(policy.Copy());
+            }
+            body.Set("policies", policies);
+            body.Set("withheld", JNode.Array());
+            body.Set("note", JNode.FromString(""));
+            reply = Json(200, body);
+            reply.Item3.Add(("ETag", etag));
+        }
+        else
+        {
+            reply = Json(scripted.Status, Error(scripted.Status == 503 ? "temporarily_unavailable" : "server_error", "scripted"));
+        }
+        if (scripted.Revision is long told && (scripted.Status == 200 || scripted.Status == 304))
+        {
+            reply.Item3.Add(("Policy-Revision", told.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+        reply.Item3.AddRange(scripted.Headers);
+        return reply;
     }
 
     public static JNode BoolDecision(bool decision)

@@ -37,6 +37,10 @@ public sealed class Pep
     // Serialises every pull (the worker's and PullNow's), so that a slower,
     // older answer can never replace a newer policy.
     readonly object _pullLock = new();
+    // When a pull was deferred by a 503 with Retry-After: the MonoNs() of the
+    // retry, which the worker takes if it is sooner than its next poll. Zero
+    // when none is asked for. Read and cleared with Interlocked.
+    long _retryAt;
 
     bool _registered;
     bool _serviceFailing;
@@ -267,6 +271,7 @@ public sealed class Pep
         bool holdsPolicy = current is not null;
         int policyCount = current is null ? 0 : current.Policies.Size;
         string syncToken = current is null ? "" : current.PolicyToken;
+        long? policyRevision = current?.Revision;
         string catalogue;
         int catalogueProperties;
         if (current is not null)
@@ -306,6 +311,7 @@ public sealed class Pep
         status.HoldsPolicy = holdsPolicy;
         status.PolicyCount = policyCount;
         status.SyncToken = syncToken;
+        status.PolicyRevision = policyRevision;
         status.Decisions = decisions;
         status.Allowed = _counters.Get("allowed");
         status.Refused = _counters.Get("refused");
@@ -339,6 +345,8 @@ public sealed class Pep
         status.Pulls = _counters.Get("pulls");
         status.PullsChanged = _counters.Get("pulls_changed");
         status.PullFailures = _counters.Get("pull_failures");
+        status.PullsDeferred = _counters.Get("pulls_deferred");
+        status.PolicySetsRefused = _counters.Get("policy_sets_refused");
         status.Heartbeats = _counters.Get("heartbeats");
         status.HeartbeatFailures = _counters.Get("heartbeat_failures");
         status.Registrations = _counters.Get("registrations");
@@ -475,6 +483,11 @@ public sealed class Pep
             if (nextPull > now + period)
             {
                 nextPull = now + period;
+            }
+            long retry = Interlocked.Exchange(ref _retryAt, 0);
+            if (retry != 0 && retry - nextPull < 0)
+            {
+                nextPull = retry;
             }
             bool pullDue = pullAsked || now >= nextPull;
             if (now >= nextHeartbeat)
@@ -627,6 +640,13 @@ public sealed class Pep
             {
                 body.Set("syncToken", JNode.FromString(_held.PolicyToken));
                 body.Set("policyCount", JNode.FromInt(_held.Policies.Size));
+                if (_held.Revision is long revision)
+                {
+                    // Only once the service has sent a revision: an older
+                    // service never sees the member, and stays current by
+                    // the sync token alone.
+                    body.Set("policyRevision", JNode.FromInt(revision));
+                }
             }
         }
         body.Set("decisions", JNode.FromInt(_counters.Get("decisions")));
@@ -676,7 +696,9 @@ public sealed class Pep
         return false;
     }
 
-    bool PullResult()
+    enum Pulled { Changed, Unchanged, Deferred }
+
+    Pulled PullResult()
     {
         if (_config.Mode == Mode.Local)
         {
@@ -686,14 +708,45 @@ public sealed class Pep
                 current = _held;
             }
             IyaSec.IyaPep.PullResult fresh = Local.Pull(_credential, _config.Base(), _config.Name, current);
-            if (fresh.Held is not null)
+            if (fresh.Deferred)
             {
-                lock (_heldLock)
+                long period = PollPeriodNs();
+                long delay = fresh.RetryAfterMs is long ms
+                    ? Math.Min(period, Math.Max(TickNs, Math.Min(ms, period / 1_000_000) * 1_000_000))
+                    : period;
+                Interlocked.Exchange(ref _retryAt, MonoNs() + delay);
+                return Pulled.Deferred;
+            }
+            if (fresh.Refused is not null)
+            {
+                _counters.Inc("policy_sets_refused");
+                if (fresh.SameRevisionOtherToken)
                 {
-                    _held = fresh.Held;
+                    // Kept until a set is installed, so it is reported once
+                    // however many polls bring the same answer.
+                    Note("revision", fresh.Refused + "; the held set is kept");
                 }
             }
-            return fresh.Changed;
+            if (fresh.Held is not null)
+            {
+                // The revision compare (in Local.Pull, against current) and
+                // this install are one step: the set is installed only over
+                // the very set it was compared with. _pullLock makes that
+                // always so; the check keeps it so if anything else installs.
+                lock (_heldLock)
+                {
+                    if (!ReferenceEquals(_held, current))
+                    {
+                        return Pulled.Unchanged;
+                    }
+                    _held = fresh.Held;
+                }
+                if (fresh.Changed && fresh.Refused is null)
+                {
+                    Note("revision", "");
+                }
+            }
+            return fresh.Changed ? Pulled.Changed : Pulled.Unchanged;
         }
         string token;
         lock (_rootsLock)
@@ -709,7 +762,7 @@ public sealed class Pep
                 _subjectRoots = freshRoots.Roots;
             }
         }
-        return freshRoots is not null;
+        return freshRoots is not null ? Pulled.Changed : Pulled.Unchanged;
     }
 
     bool PullCounted()
@@ -722,16 +775,22 @@ public sealed class Pep
 
     bool PullCountedLocked()
     {
-        bool changed;
+        Pulled pulled;
         try
         {
-            changed = PullResult();
+            pulled = PullResult();
         }
         catch (PepException)
         {
             _counters.Inc("pull_failures");
             throw;
         }
+        if (pulled == Pulled.Deferred)
+        {
+            _counters.Inc("pulls_deferred");
+            return false;
+        }
+        bool changed = pulled == Pulled.Changed;
         long now = MonoNs();
         _counters.Inc("pulls");
         lock (_timingLock)
@@ -1149,6 +1208,8 @@ public sealed class Pep
             ["pulls"] = 0,
             ["pulls_changed"] = 0,
             ["pull_failures"] = 0,
+            ["pulls_deferred"] = 0,
+            ["policy_sets_refused"] = 0,
             ["heartbeats"] = 0,
             ["heartbeat_failures"] = 0,
             ["registrations"] = 0,
