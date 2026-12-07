@@ -10,7 +10,11 @@
     <Version>0.1.0</Version>
     <Authors>Iya CyberSecurity Solutions, LLC</Authors>
     <Description>The iya-sts remote Policy Enforcement Point, embedded in a .NET application.</Description>
-    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/rcbj/iya-pep-csharp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/rcbj/iya-pep-csharp</PackageProjectUrl>
+    <IsPackable>true</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>

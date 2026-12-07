@@ -11,6 +11,24 @@ It registers with iya-sts, pulls policy, and decides either in process or by ask
 
 Only a Permit is HTTP 200. Deny, Unavailable, a missing policy, an unreachable PDP, a bad answer, an engine fault, and a panic while deciding are HTTP 403. A missing attribute is a Deny. A processing or syntax error is Unavailable. A Permit whose obligation the host did not declare in `supportedObligations` is a Deny.
 
+### Policy revisions (`local`)
+
+iya-sts gives every change to a realm's policy repository a revision: a whole number it assigns, one higher than any before it ([iya-sts #2352](https://github.com/rcbj/iya-sts/issues/2352)). `GET /xacml/pep/policies` carries the repository's revision at the top and each policy's on its row, and the `Policy-Revision` header carries the top-level one on the 200 and on the 304.
+
+- **An older set is never installed.** A set whose revision is lower than the one held, or that would take any policy back to a lower revision than the copy held, is discarded and the held set kept. It is not an error: `Status().PolicySetsRefused` counts it. The catalogue in the same pull is still taken.
+- **An equal revision under a new sync token is installed**, and the new token adopted: the service moves the token without a new revision for a change that decides nothing (a description, an orphan mark).
+- **A 304 raises the held revision** when its `Policy-Revision` is higher. A lower one is taken only as below.
+- **When the service's revision really goes down.** A restore of the service's database from backup rolls its counter back with its policies, and a service on the memory store numbers from 1 again after a restart. Without an escape the PEP would keep the pre-restore policies, or read "not current" on every heartbeat, until the process restarted. There are two:
+  - **Three agreeing answers.** After `Local.RegressionAgreements` (3) answers in a row that go back to the same lower revision under the same sync token, that revision becomes the floor: the set is installed and its policy revisions replace the ones held, or, for a 304, the held revision is lowered to its `Policy-Revision` (and any policy revision held above it forgotten). Another node a moment behind, or two pulls racing, give at most one stale answer between newer ones, and any answer that does not agree starts the count again, so a stale answer is still refused. The counting and the adopting are part of the same compare-and-install step as the install. With the default polling that is three polls; `PullNow` is a poll too.
+  - **A full pull**, one sent with no sync token, installs whatever the service sends and takes its revisions as held. The PEP sends one on its first pull. There is no public call that forces one later; a new `Pep` (a process restart) starts with one.
+  - A refusal is written once, with `System.Diagnostics.Trace.TraceWarning`, when answers start going back to a given revision and token, not on every poll; adopting a lower floor is written once the same way. A host sees them through a `TraceListener`.
+- **Two answers at the same revision with different tokens**: the later pull wins, because pulls run one at a time and the second installs over the first. The PEP cannot tell which of the two the service issued later; if it was the first, the next poll sends the token held, the service answers with its current set, and that repairs it.
+- **The heartbeat reports it** as `policyRevision`, so the service counts the PEP current only while it holds both the current sync token and the current revision.
+- **`503 temporarily_unavailable`** (a change still being numbered on another node) keeps the held set and pulls again after `Retry-After`, at least a second and never later than the next poll. `Status().PullsDeferred` counts it; it is not a pull failure.
+- **A service that sends no revisions** is followed by its sync token alone, exactly as before, and the heartbeat carries no `policyRevision`.
+- `Status().PolicyRevision` is the highest revision held, or null when none is. The same rule holds whichever API pulls: `Start`, `StartAsync`, `PullNow`, the worker's poll, and the pull a `pep-policies-changed` event asks for.
+- **`central` mode pulls no policies**, so none of this applies to it: the service decides with its own current set.
+
 ## Use
 
 ```csharp
@@ -46,6 +64,21 @@ await pep.StopAsync(cancellationToken);
 - **`StartAsync`** registers and makes the first pull off the caller's thread. A token already cancelled starts nothing.
 - **`StopAsync`** tells the PEP's thread to end and waits, off the caller's thread, while it ships the last decision records. Cancelling stops the wait, not the stop.
 
+### Thread safety
+
+**Create one `Pep` per PEP identity and share it across the whole process.** Every public member of `Pep` is safe to call from any number of threads at once, and the async members may be awaited concurrently:
+
+- **`Decide` and `DecideAsync`** may run in parallel for any subjects. Each call answers its own subject; the Permit cache is keyed by the whole evaluation body, so one subject's Permit is never served to another.
+- **`OnPolicyEvent`** may arrive while decisions are in flight. A Permit that an evaluation brings back after the event (or after a failed evaluation or heartbeat cleared the cache) answers its own caller but is not cached, so no Permit from before a policy change outlives it.
+- **`PullNow`** and the PEP's own pull are serialised, so a slow, older answer never replaces a newer policy.
+- **The revision compare and the install are one step**, under the pull lock and against the very set compared with, so two pulls finishing in either order (a poll and a `pep-policies-changed` refresh, or `StartAsync` and `PullNow`) always end on the higher revision.
+- **`Start` and `Stop`** (and their async forms) may race: each worker thread has its own stop signal, so a `Stop` always ends the worker it took, and at most one worker runs.
+- **The Permit cache is a bounded LRU** (`permitCacheMaxEntries`, 10000 by default) with O(1) reads and inserts under one lock.
+- **The back channel** is one `HttpClient` per `Pep`, whose pooled connections are recycled every 2 minutes so a DNS change of the service is seen.
+
+Do not create a `Pep` per request: each one holds a worker thread, a connection pool and its own registration with the service.
+`PepConfig` is read at `Create`; don't change it from another thread afterwards.
+
 ## The PEP's credential
 
 The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, the PEP:
@@ -71,6 +104,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | 30000 | |
 | `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `permitCacheMaxEntries` | 10000 | The most Permits the `central` cache holds, from 1 to 1000000. Over the cap the least recently used Permit is evicted; expired Permits are dropped when read and swept on an insert and on the PEP's tick. |
 | `signals` | false | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | [] | Obligation types the application discharges. |
 | `tlsCa` | | PEM trust anchors for the service, added to the platform's roots. |

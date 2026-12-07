@@ -281,6 +281,29 @@ public sealed class Scripted
     }
 }
 
+/// <summary>
+/// One scripted policy answer. A 200 carries the token, the revision (when not
+/// null) and the policies; a 304 the Policy-Revision header (when not null);
+/// anything else an OAuth error body. The headers are added as they are.
+/// </summary>
+public sealed class PolicyReply
+{
+    public int Status { get; }
+    public string Token { get; }
+    public long? Revision { get; }
+    public List<JNode> Policies { get; }
+    public List<(string Name, string Value)> Headers { get; }
+
+    public PolicyReply(int status, string token, long? revision, List<JNode>? policies = null, List<(string, string)>? headers = null)
+    {
+        Status = status;
+        Token = token;
+        Revision = revision;
+        Policies = policies ?? new List<JNode>();
+        Headers = headers ?? new List<(string, string)>();
+    }
+}
+
 public sealed class Script
 {
     public readonly object Gate = new();
@@ -293,12 +316,42 @@ public sealed class Script
     public bool HeartbeatCurrent = true;
     public List<JNode> Policies { get; } = new();
     public string PolicyToken = "p1";
+    // The repository revision the policy pull carries, in the body and the
+    // Policy-Revision header (200 and 304). Null is a service from before
+    // revisions, which sends neither.
+    public long? PolicyRevision;
+    // Answers for GET /xacml/pep/policies, taken in order before the fields
+    // above are used.
+    public Queue<PolicyReply> PolicyReplies { get; } = new();
     public List<JNode> CatalogueRows { get; } = new();
     public string CatalogueToken = "c1";
     public bool ObligationsProfile;
     public string PipAnswer = "";
     public int RegisterStatus = 201;
     public int EvaluationDelayMs;
+    // Per-request delays, taken in arrival order when the request is
+    // recorded, so a test can make one answer slow and the next one fast.
+    public Queue<int> EvaluationDelays { get; } = new();
+    public Queue<int> PolicyDelays { get; } = new();
+    // When set, the evaluation's answer is decided from its body (the
+    // concurrency tests answer each subject differently).
+    public Func<JNode, bool>? Decides;
+    // When set, the evaluation is answered 302 with this Location.
+    public string? EvaluationRedirect;
+
+    /// <summary>How long to hold this answer. The caller holds <see cref="Gate"/>.</summary>
+    public int DelayFor(string path)
+    {
+        if (path.EndsWith("/access/v1/evaluation", StringComparison.Ordinal))
+        {
+            return EvaluationDelays.Count > 0 ? EvaluationDelays.Dequeue() : EvaluationDelayMs;
+        }
+        if (path.EndsWith("/xacml/pep/policies", StringComparison.Ordinal))
+        {
+            return PolicyDelays.Count > 0 ? PolicyDelays.Dequeue() : 0;
+        }
+        return 0;
+    }
 
     public (int Status, string Body, List<(string, string)> Headers) Answer(Seen request, int[] tokens, bool[] nonceAsked)
     {
@@ -354,25 +407,16 @@ public sealed class Script
         }
         if (request.Method == "GET" && path == "/xacml/pep/policies")
         {
+            if (PolicyReplies.Count > 0)
+            {
+                return PolicyAnswer(PolicyReplies.Dequeue());
+            }
             string etag = "\"" + PolicyToken + "\"";
             if (etag == request.Header("If-None-Match"))
             {
-                return (304, "", new List<(string, string)> { ("ETag", etag) });
+                return PolicyAnswer(new PolicyReply(304, PolicyToken, PolicyRevision));
             }
-            JNode body = JNode.Object();
-            body.Set("syncToken", JNode.FromString(PolicyToken));
-            body.Set("root", JNode.FromString("root"));
-            JNode policies = JNode.Array();
-            foreach (JNode policy in Policies)
-            {
-                policies.Items.Add(policy.Copy());
-            }
-            body.Set("policies", policies);
-            body.Set("withheld", JNode.Array());
-            body.Set("note", JNode.FromString(""));
-            (int status, string text, List<(string, string)> headers) = Json(200, body);
-            headers.Add(("ETag", etag));
-            return (status, text, headers);
+            return PolicyAnswer(new PolicyReply(200, PolicyToken, PolicyRevision, Policies));
         }
         if (request.Method == "GET" && path == "/xacml/pep/authzen-catalogue")
         {
@@ -415,11 +459,19 @@ public sealed class Script
         {
             return (200, PipAnswer, new List<(string, string)> { ("Content-Type", "application/xml") });
         }
+        if (request.Method == "POST" && path == "/access/v1/evaluation" && EvaluationRedirect is not null)
+        {
+            return (302, "", new List<(string, string)> { ("Location", EvaluationRedirect) });
+        }
         if (request.Method == "POST" && path == "/access/v1/evaluation")
         {
             Scripted? scripted = Evaluations.Count > 0 ? Evaluations.Dequeue() : null;
             int status = scripted is null ? EvaluationStatus : scripted.Status;
             JNode? value = scripted is null ? EvaluationBody : scripted.Body;
+            if (scripted is null && Decides is not null)
+            {
+                value = BoolDecision(Decides(request.Json() ?? JNode.Object()));
+            }
             (int code, string text, List<(string, string)> headers) = Json(status, value);
             if (scripted is not null)
             {
@@ -448,6 +500,46 @@ public sealed class Script
             return Json(200, body);
         }
         return Json(404, Error("not_found", null));
+    }
+
+    static (int, string, List<(string, string)>) PolicyAnswer(PolicyReply scripted)
+    {
+        string etag = "\"" + scripted.Token + "\"";
+        (int, string, List<(string, string)>) reply;
+        if (scripted.Status == 304)
+        {
+            reply = (304, "", new List<(string, string)> { ("ETag", etag) });
+        }
+        else if (scripted.Status == 200)
+        {
+            JNode body = JNode.Object();
+            body.Set("syncToken", JNode.FromString(scripted.Token));
+            if (scripted.Revision is long revision)
+            {
+                body.Set("revision", JNode.FromInt(revision));
+            }
+            body.Set("root", JNode.FromString("root"));
+            JNode policies = JNode.Array();
+            foreach (JNode policy in scripted.Policies)
+            {
+                policies.Items.Add(policy.Copy());
+            }
+            body.Set("policies", policies);
+            body.Set("withheld", JNode.Array());
+            body.Set("note", JNode.FromString(""));
+            reply = Json(200, body);
+            reply.Item3.Add(("ETag", etag));
+        }
+        else
+        {
+            reply = Json(scripted.Status, Error(scripted.Status == 503 ? "temporarily_unavailable" : "server_error", "scripted"));
+        }
+        if (scripted.Revision is long told && (scripted.Status == 200 || scripted.Status == 304))
+        {
+            reply.Item3.Add(("Policy-Revision", told.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+        reply.Item3.AddRange(scripted.Headers);
+        return reply;
     }
 
     public static JNode BoolDecision(bool decision)
@@ -616,18 +708,10 @@ public sealed class Stub : IDisposable
                     }
                     byte[] raw = length == 0 ? Array.Empty<byte>() : ReadExact(stream, length);
                     var seen = new Seen(request[0], path, query, headers, Encoding.UTF8.GetString(raw));
-                    (int status, string responseBody, List<(string, string)> extra) = Record(seen);
-                    if (path.EndsWith("/access/v1/evaluation", StringComparison.Ordinal))
+                    (int status, string responseBody, List<(string, string)> extra, int delay) = Record(seen);
+                    if (delay > 0)
                     {
-                        int delay;
-                        lock (Script.Gate)
-                        {
-                            delay = Script.EvaluationDelayMs;
-                        }
-                        if (delay > 0)
-                        {
-                            Thread.Sleep(delay);
-                        }
+                        Thread.Sleep(delay);
                     }
                     byte[] data = Encoding.UTF8.GetBytes(responseBody);
                     var writer = new StringBuilder();
@@ -651,7 +735,7 @@ public sealed class Stub : IDisposable
         }
     }
 
-    (int, string, List<(string, string)>) Record(Seen seen)
+    (int, string, List<(string, string)>, int) Record(Seen seen)
     {
         lock (_seenLock)
         {
@@ -664,7 +748,7 @@ public sealed class Stub : IDisposable
             (int status, string body, List<(string, string)> headers) = Script.Answer(seen, tokens, asked);
             _tokens = tokens[0];
             _nonceAsked = asked[0];
-            return (status, body, headers);
+            return (status, body, headers, Script.DelayFor(seen.Path));
         }
     }
 
@@ -712,6 +796,7 @@ public sealed class Stub : IDisposable
     {
         200 => "OK",
         201 => "Created",
+        302 => "Found",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
