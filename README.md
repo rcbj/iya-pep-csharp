@@ -87,6 +87,12 @@ The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, th
 
 The key is certified, and the PEP bound to its application, with iya-sts's `issue-pep-credential`. `KeyThumbprint()` is the RFC 7638 thumbprint, so the host library can refuse a configuration where the PEP's key is one of its own. `ReloadKey()` reads a rotated key at once; otherwise the file is checked every 30 s.
 
+### Signatures it makes and verifies
+
+The PEP signs its self-assertion and its DPoP proofs with ES256 or RS256, by the kind of key. It has no post-quantum algorithm: an ML-DSA or composite key is refused as a configuration error.
+
+It verifies no signature itself. The service answers it over TLS, whose server certificate is checked, and it treats its access token as opaque. The host library verifies the signal stream before it calls the PEP. So the realm may sign its tokens in any algorithm, post-quantum ones included, without a change here.
+
 ## Configuration
 
 `PepConfig.FromJson` reads a library's `pep` section. JSON keys stay camelCase. Unknown members are refused. A zero that is a legal value stays zero. A number must be written as an integer: `15000.0` and `1.5e4` are refused, as Rust's `as_u64` refuses them.
